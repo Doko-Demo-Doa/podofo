@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "PoDoFo",
-    platforms: [ .iOS(.v17) ],
+    platforms: [ .iOS("16.3") ],
     products: [ .library(name: "PoDoFo", targets: ["PoDoFo"]) ],
     targets: [
         .binaryTarget(

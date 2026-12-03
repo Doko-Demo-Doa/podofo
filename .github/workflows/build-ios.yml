@@ -108,7 +108,7 @@ jobs:
       - name: Verify XCFramework structure
         run: |
           plutil -p build/ios/framework/PoDoFo.xcframework/Info.plist
-          lipo -info build/ios/framework/PoDoFo.xcframework/ios-arm64_x86_64-simulator/PoDoFo.a
+          lipo -info build/ios/framework/PoDoFo.xcframework/ios-arm64_x86_64-simulator/libPoDoFo.a
 
       - name: Zip XCFramework
         working-directory: build/ios/framework
@@ -195,7 +195,7 @@ jobs:
 
           let package = Package(
               name: "PoDoFo",
-              platforms: [ .iOS(.v17) ],
+              platforms: [ .iOS("16.3") ],
               products: [ .library(name: "PoDoFo", targets: ["PoDoFo"]) ],
               targets: [
                   .binaryTarget(

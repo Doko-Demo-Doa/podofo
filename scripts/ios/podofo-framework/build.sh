@@ -1,7 +1,7 @@
 #!/bin/bash
 # Compiles the Objective-C++ bridging layer (src/wrapper/ios/*.mm) for all 3
 # iOS slices, combines each slice's bridge objects + PoDoFo + every
-# dependency's static lib into one PoDoFo.a per slice (mirroring
+# dependency's static lib into one libPoDoFo.a per slice (mirroring
 # scripts/android/podofo-aar/build.sh's whole-archive .so link, but as a
 # static lib instead of a shared one — no equivalent of Android's separate
 # libc++_shared.so copy step is needed here since libc++ on Apple platforms
@@ -54,7 +54,7 @@ for h in "$BRIDGE_SRC_DIR"/*.h; do
 done
 
 # 1. Compile the bridge for each slice, then combine with PoDoFo + every
-#    dependency's static lib into one PoDoFo.a per slice.
+#    dependency's static lib into one libPoDoFo.a per slice.
 for SLICE in "${IOS_SLICES[@]}"; do
     echo "=== Compiling bridge for $SLICE ==="
 
@@ -83,7 +83,7 @@ for SLICE in "${IOS_SLICES[@]}"; do
     # Homebrew's GNU libtool (needed for libxml2's autogen.sh) onto PATH,
     # and GNU libtool has no `-static` mode at all ("unrecognised option")
     # — only Apple's own libtool does, so this must bypass the PATH lookup.
-    /usr/bin/libtool -static -o "$SLICE_LIB_DIR/PoDoFo.a" \
+    /usr/bin/libtool -static -o "$SLICE_LIB_DIR/libPoDoFo.a" \
         "$ORGANIZED_LIBS_DIR/$SLICE/lib/"*.a \
         "${OBJS[@]}"
 done
@@ -93,11 +93,11 @@ done
 echo "=== Assembling platform libraries ==="
 mkdir -p "$OUTPUT_DIR/platform/ios-arm64/include" "$OUTPUT_DIR/platform/ios-simulator/include"
 
-cp "$OUTPUT_DIR/slice/ios-arm64/PoDoFo.a" "$OUTPUT_DIR/platform/ios-arm64/PoDoFo.a"
+cp "$OUTPUT_DIR/slice/ios-arm64/libPoDoFo.a" "$OUTPUT_DIR/platform/ios-arm64/libPoDoFo.a"
 lipo -create \
-    "$OUTPUT_DIR/slice/ios-arm64-simulator/PoDoFo.a" \
-    "$OUTPUT_DIR/slice/ios-x86_64-simulator/PoDoFo.a" \
-    -output "$OUTPUT_DIR/platform/ios-simulator/PoDoFo.a"
+    "$OUTPUT_DIR/slice/ios-arm64-simulator/libPoDoFo.a" \
+    "$OUTPUT_DIR/slice/ios-x86_64-simulator/libPoDoFo.a" \
+    -output "$OUTPUT_DIR/platform/ios-simulator/libPoDoFo.a"
 
 # 3. Headers: PoDoFo's own C++ headers (only needed so the bridge headers'
 #    own #includes resolve — a pure ObjC/Swift consumer only ever imports
@@ -120,8 +120,8 @@ done
 echo "=== Creating XCFramework ==="
 rm -rf "$OUTPUT_DIR/PoDoFo.xcframework"
 xcodebuild -create-xcframework \
-    -library "$OUTPUT_DIR/platform/ios-arm64/PoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-arm64/include" \
-    -library "$OUTPUT_DIR/platform/ios-simulator/PoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-simulator/include" \
+    -library "$OUTPUT_DIR/platform/ios-arm64/libPoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-arm64/include" \
+    -library "$OUTPUT_DIR/platform/ios-simulator/libPoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-simulator/include" \
     -output "$OUTPUT_DIR/PoDoFo.xcframework"
 
 rm -rf "$OUTPUT_DIR/obj" "$OUTPUT_DIR/slice"
