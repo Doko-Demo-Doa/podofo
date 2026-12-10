@@ -6,15 +6,18 @@
 #include "PdfField.h"
 #include "PdfArray.h"
 #include "PdfDictionary.h"
+#include <podofo/private/PdfArrayIndexing.h>
 
 using namespace std;
 using namespace PoDoFo;
 
 PdfFieldChildrenCollectionBase::PdfFieldChildrenCollectionBase(PdfField& field)
-    : m_field(&field), m_kidsArray(nullptr)
+    : m_kidsIndexing(new PdfArrayIndexing()), m_field(&field), m_kidsArray(nullptr)
 {
     initFields();
 }
+
+PdfFieldChildrenCollectionBase::~PdfFieldChildrenCollectionBase() { }
 
 PdfField& PdfFieldChildrenCollectionBase::CreateChild()
 {
@@ -55,7 +58,8 @@ void PdfFieldChildrenCollectionBase::RemoveFieldAt(unsigned index)
     promoteDirectEntries();
     m_kidsArray->RemoveAt(index);
     m_Fields.erase(m_Fields.begin() + index);
-    fixIndices(index);
+    // The following indices are shifted
+    m_kidsIndexing->Reset(*m_kidsArray);
 
     // NOTE: No need to remove the object from the document
     // indirect object list: it will be garbage collected
@@ -63,17 +67,17 @@ void PdfFieldChildrenCollectionBase::RemoveFieldAt(unsigned index)
 
 void PdfFieldChildrenCollectionBase::RemoveField(const PdfReference& ref)
 {
-    auto found = m_fieldMap.find(ref);
-    if (found == m_fieldMap.end())
+    unsigned index;
+    if (!tryFindIndex(ref, index))
         return;
 
-    unsigned index = found->second;
     PODOFO_ASSERT(index < m_Fields.size());
     inlineKidsArray();
     promoteDirectEntries();
     m_kidsArray->RemoveAt(index);
     m_Fields.erase(m_Fields.begin() + index);
-    fixIndices(index);
+    // The following indices are shifted
+    m_kidsIndexing->Reset(*m_kidsArray);
 
     // NOTE: No need to remove the object from the document
     // indirect object list: it will be garbage collected
@@ -122,7 +126,7 @@ PdfField& PdfFieldChildrenCollectionBase::AddChild(shared_ptr<PdfField> field)
         promoteDirectEntries();
     }
 
-    m_fieldMap[field->GetObject().GetIndirectReference()] = (unsigned)m_Fields.size();
+    unsigned index = (unsigned)m_Fields.size();
     m_kidsArray->AddIndirectSafe(field->GetObject());
 
     // A widget bound field is co-owned by its widget, which
@@ -133,16 +137,28 @@ PdfField& PdfFieldChildrenCollectionBase::AddChild(shared_ptr<PdfField> field)
 
     auto ret = field.get();
     m_Fields.push_back(std::move(field));
+    (void)m_kidsIndexing->TryAdd(*m_kidsArray, index);
     return *ret;
 }
 
-shared_ptr<PdfField> PdfFieldChildrenCollectionBase::GetFieldPtr(const PdfReference& ref) const
+shared_ptr<PdfField> PdfFieldChildrenCollectionBase::GetFieldPtr(const PdfObject& obj) const
 {
-    auto found = m_fieldMap.find(ref);
-    if (found == m_fieldMap.end())
-        return nullptr;
+    unsigned index;
+    if (obj.IsIndirect())
+    {
+        if (!tryFindIndex(obj.GetIndirectReference(), index))
+            return nullptr;
+    }
+    else
+    {
+        // Direct fields all share the null reference:
+        // they are found by their position in the array
+        if (m_kidsArray == nullptr || obj.GetParent() != m_kidsArray)
+            return nullptr;
 
-    unsigned index = found->second;
+        index = (unsigned)(&obj - &(*m_kidsArray)[0]);
+    }
+
     PODOFO_ASSERT(index < m_Fields.size());
     return m_Fields[index];
 }
@@ -180,11 +196,10 @@ PdfField& PdfFieldChildrenCollectionBase::getFieldAt(unsigned index) const
 
 PdfField& PdfFieldChildrenCollectionBase::getField(const PdfReference& ref) const
 {
-    auto found = m_fieldMap.find(ref);
-    if (found == m_fieldMap.end())
+    unsigned index;
+    if (!tryFindIndex(ref, index))
         PODOFO_RAISE_ERROR(PdfErrorCode::ValueOutOfRange);
 
-    unsigned index = found->second;
     PODOFO_ASSERT(index < m_Fields.size());
     auto ret = m_Fields[index].get();
     if (ret == nullptr)
@@ -204,9 +219,7 @@ void PdfFieldChildrenCollectionBase::initFields()
     unsigned i = 0;
     for (auto obj : m_kidsArray->GetIndirectIterator())
     {
-        auto& ref = obj->GetIndirectReference();
-        // NOTE: Direct fields all share the 0 0 R reference
-        if (!m_fieldMap.try_emplace(ref, i).second && ref.IsIndirect())
+        if (!m_kidsIndexing->TryAdd(*m_kidsArray, i))
         {
             // A repeated reference is wrapped only once: the duplicate is a placeholder
             m_Fields.push_back(nullptr);
@@ -231,8 +244,12 @@ void PdfFieldChildrenCollectionBase::initFields()
 // objects, as the specification requires, and the elements are rebound to them
 void PdfFieldChildrenCollectionBase::promoteDirectEntries()
 {
+    // Direct entries can come only from the loaded file, as additions are always
+    // indirect, so this runs once
+    if (!m_kidsIndexing->HasDirectEntries())
+        return;
+
     PODOFO_ASSERT(m_kidsArray->GetSize() == m_Fields.size());
-    bool promoted = false;
     for (unsigned i = 0; i < m_kidsArray->GetSize(); i++)
     {
         auto& elem = (*m_kidsArray)[i];
@@ -242,39 +259,17 @@ void PdfFieldChildrenCollectionBase::promoteDirectEntries()
             auto& obj = PoDoFo::MoveToIndirect(elem);
             if (m_Fields[i] != nullptr)
                 m_Fields[i]->SetObject(obj);
-
-            promoted = true;
         }
     }
 
-    if (!promoted)
-        return;
-
-    // Key the map again, as the promoted entries have their own references now
-    m_fieldMap.clear();
-    unsigned i = 0;
-    for (auto obj : m_kidsArray->GetIndirectIterator())
-    {
-        (void)m_fieldMap.try_emplace(obj->GetIndirectReference(), i);
-        i++;
-    }
+    // The promoted entries have their own references now
+    m_kidsIndexing->Reset(*m_kidsArray);
 }
 
-void PdfFieldChildrenCollectionBase::fixIndices(unsigned index)
+bool PdfFieldChildrenCollectionBase::tryFindIndex(const PdfReference& ref, unsigned& index) const
 {
-    for (auto it = m_fieldMap.begin(); it != m_fieldMap.end(); )
-    {
-        if (it->second == index)
-        {
-            // The entry of the removed slot: it exists also for placeholders
-            it = m_fieldMap.erase(it);
-            continue;
-        }
+    if (m_kidsArray == nullptr)
+        return false;
 
-        // Decrement indices where needed
-        if (it->second > index)
-            it->second--;
-
-        it++;
-    }
+    return m_kidsIndexing->TryFind(*m_kidsArray, ref, index);
 }

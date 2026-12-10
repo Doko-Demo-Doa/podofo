@@ -260,6 +260,99 @@ startxref
     REQUIRE(&children.GetFieldAt(2) == &last);
 }
 
+TEST_CASE("TestDirectFieldChildrenParent")
+{
+    // Direct fields all share the null reference: the children of the
+    // second one must not be parented to the wrapper of the first one
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[<</FT/Tx/T(a)>><</FT/Tx/T(b)/Kids[<</T(c)>>]>>]>>>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj
+trailer<</Root 1 0 R/Size 4>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& field = doc.GetAcroForm()->GetFieldAt(1);
+    auto& children = field.GetChildren();
+    REQUIRE(children.GetFieldAt(0).GetParentSafe() == &field);
+    REQUIRE(children.CreateChild().GetParentSafe() == &field);
+}
+
+TEST_CASE("TestDirectFieldNewChildParentKey")
+{
+    // A direct field must be moved to an indirect object
+    // before the /Parent of a new child references it
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[<</FT/Tx/T(a)/Kids[<</FT/Tx/T(b)>>]>>]>>>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj
+trailer<</Root 1 0 R/Size 4>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& field = doc.GetAcroForm()->GetFieldAt(0);
+    auto& child = field.GetChildren().CreateChild();
+    REQUIRE(field.GetObject().IsIndirect());
+    REQUIRE(child.GetDictionary().MustGetKey("Parent").GetReference() == field.GetObject().GetIndirectReference());
+
+    // The name matches the field with /Kids, which becomes the parent of the new one
+    PdfMemDocument doc2;
+    doc2.LoadFromBuffer(pdf);
+    auto& field2 = doc2.GetAcroForm()->GetFieldAt(0);
+    auto& child2 = doc2.GetPages().GetPageAt(0).CreateField<PdfTextBox>("a", Rect(0, 0, 5, 5));
+    REQUIRE(field2.GetObject().IsIndirect());
+    REQUIRE(child2.GetDictionary().MustGetKey("Parent").GetReference() == field2.GetObject().GetIndirectReference());
+}
+
+TEST_CASE("TestCreateFieldNameLookup")
+{
+    // A new field with the name of a top-level one becomes its child: the first
+    // field with the name is the parent, also after a field is renamed
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R 5 0 R 6 0 R]>>>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj
+4 0 obj<</FT/Tx/T(a)/Kids[]>>endobj
+5 0 obj<</FT/Btn/T(a)/Kids[]>>endobj
+6 0 obj<</FT/Tx/T(b)/Kids[]>>endobj
+trailer<</Root 1 0 R/Size 7>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& form = *doc.GetAcroForm();
+    auto& page = doc.GetPages().GetPageAt(0);
+    page.CreateField<PdfTextBox>("a", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 3);
+    REQUIRE(form.GetFieldAt(0).GetChildren().GetCount() == 1);
+
+    form.GetFieldAt(2).SetName(PdfString("c"));
+    page.CreateField<PdfTextBox>("c", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 3);
+    REQUIRE(form.GetFieldAt(2).GetChildren().GetCount() == 1);
+
+    // The /T of a widget merged with its field is the name of the field
+    auto& field = page.CreateField<PdfTextBox>("d", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 4);
+    field.MustGetWidget().SetTitle(PdfString("e"));
+    page.CreateField<PdfTextBox>("e", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 4);
+
+    // A field added after the names are indexed is indexed as well
+    page.CreateField<PdfTextBox>("f", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 5);
+    page.CreateField<PdfTextBox>("f", Rect(0, 0, 5, 5));
+    REQUIRE(form.GetFieldCount() == 5);
+}
+
 TEST_CASE("TestFieldFullNameParentCycle")
 {
     // The /Parent of the field points to the field itself

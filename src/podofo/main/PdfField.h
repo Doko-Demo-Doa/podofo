@@ -255,7 +255,7 @@ private:
 
 private:
     static std::unique_ptr<PdfField> createField(PdfAnnotationWidget& widget,
-        PdfFieldType type, std::shared_ptr<PdfField>&& parent, bool insertInAcroform);
+        PdfFieldType type, std::shared_ptr<PdfField>&& parent);
 
     static std::unique_ptr<PdfField> createField(PdfAcroForm& acroform, PdfFieldType type,
         std::shared_ptr<PdfField>&& parent);
@@ -266,6 +266,7 @@ private:
     void init();
     void initParent();
     void initChildren();
+    void ensureIndirect();
     void ensureAccessibilityIfNeeded(const std::string_view& fieldName);
     void setName(const PdfString& name);
     void addAlternativeAction(const PdfName& name, const PdfAction& action);
