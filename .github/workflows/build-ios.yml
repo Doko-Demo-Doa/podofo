@@ -108,7 +108,7 @@ jobs:
       - name: Verify XCFramework structure
         run: |
           plutil -p build/ios/framework/PoDoFo.xcframework/Info.plist
-          lipo -info build/ios/framework/PoDoFo.xcframework/ios-arm64_x86_64-simulator/libPoDoFo.a
+          lipo -info build/ios/framework/PoDoFo.xcframework/ios-arm64_x86_64-simulator/PoDoFo.framework/PoDoFo
 
       - name: Zip XCFramework
         working-directory: build/ios/framework

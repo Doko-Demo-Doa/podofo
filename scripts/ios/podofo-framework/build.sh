@@ -1,12 +1,13 @@
 #!/bin/bash
 # Compiles the Objective-C++ bridging layer (src/wrapper/ios/*.mm) for all 3
 # iOS slices, combines each slice's bridge objects + PoDoFo + every
-# dependency's static lib into one libPoDoFo.a per slice (mirroring
+# dependency's static lib into one static archive per slice (mirroring
 # scripts/android/podofo-aar/build.sh's whole-archive .so link, but as a
 # static lib instead of a shared one — no equivalent of Android's separate
 # libc++_shared.so copy step is needed here since libc++ on Apple platforms
 # is a system library, not something bundled), lipos the two simulator
-# slices together, and assembles the final PoDoFo.xcframework.
+# slices together, wraps each platform in a static PoDoFo.framework and
+# assembles the final PoDoFo.xcframework.
 #
 # Usage: build.sh <ORGANIZED_LIBS_DIR> <BRIDGE_SRC_DIR> <OUTPUT_DIR>
 #   ORGANIZED_LIBS_DIR: output of organize_libs.sh (per-slice lib/+include/)
@@ -54,7 +55,7 @@ for h in "$BRIDGE_SRC_DIR"/*.h; do
 done
 
 # 1. Compile the bridge for each slice, then combine with PoDoFo + every
-#    dependency's static lib into one libPoDoFo.a per slice.
+#    dependency's static lib into one static archive per slice.
 for SLICE in "${IOS_SLICES[@]}"; do
     echo "=== Compiling bridge for $SLICE ==="
 
@@ -88,40 +89,93 @@ for SLICE in "${IOS_SLICES[@]}"; do
         "${OBJS[@]}"
 done
 
-# 2. lipo the two simulator slices together into one fat library; the
-#    device slice stays single-arch.
-echo "=== Assembling platform libraries ==="
-mkdir -p "$OUTPUT_DIR/platform/ios-arm64/include" "$OUTPUT_DIR/platform/ios-simulator/include"
+# 2. Wrap each platform's archive in a static PoDoFo.framework. A library
+#    XCFramework would have Xcode copy its Headers/ (module.modulemap
+#    included) into $(BUILT_PRODUCTS_DIR)/include, colliding with any other
+#    library XCFramework doing the same (e.g. React Native's
+#    ReactNativeHeaders.xcframework: "Multiple commands produce
+#    .../include/module.modulemap"). A framework keeps its headers and
+#    modulemap inside its own bundle. The two simulator slices are lipo'd
+#    together; the device slice stays single-arch.
+echo "=== Assembling platform frameworks ==="
 
-cp "$OUTPUT_DIR/slice/ios-arm64/libPoDoFo.a" "$OUTPUT_DIR/platform/ios-arm64/libPoDoFo.a"
-lipo -create \
-    "$OUTPUT_DIR/slice/ios-arm64-simulator/libPoDoFo.a" \
-    "$OUTPUT_DIR/slice/ios-x86_64-simulator/libPoDoFo.a" \
-    -output "$OUTPUT_DIR/platform/ios-simulator/libPoDoFo.a"
+# Explicit header list rather than an umbrella header: the C++ headers
+# under Headers/podofo/ must stay outside the module (they can't be
+# imported by ObjC/Swift), which an umbrella header would warn about.
+# The explicit "link framework" is needed because any "link" declaration
+# disables clang's implicit framework autolinking.
+MODULE_HEADERS=""
+for h in "${PUBLIC_HEADERS[@]}"; do
+    MODULE_HEADERS+="    header \"$(basename "$h")\""$'\n'
+done
 
-# 3. Headers: PoDoFo's own C++ headers (only needed so the bridge headers'
-#    own #includes resolve — a pure ObjC/Swift consumer only ever imports
-#    the umbrella PoDoFo.h) plus every public bridge header, identical for
-#    both platforms.
-for PLATFORM_DIR in "$OUTPUT_DIR/platform/ios-arm64" "$OUTPUT_DIR/platform/ios-simulator"; do
-    cp -r "$ORGANIZED_LIBS_DIR/ios-arm64/include/"* "$PLATFORM_DIR/include/"
-    cp "${PUBLIC_HEADERS[@]}" "$PLATFORM_DIR/include/"
+make_framework() {
+    local FW_DIR="$1"
+    local PLATFORM_NAME="$2"
+    mkdir -p "$FW_DIR/Headers" "$FW_DIR/Modules"
 
-    cat > "$PLATFORM_DIR/include/module.modulemap" << EOF
-module PoDoFo {
-    umbrella header "PoDoFo.h"
-    export *
+    # PoDoFo's C++ headers ship for C++ consumers (#include <PoDoFo/podofo/podofo.h>):
+    # they include each other with relative paths, so they resolve in place.
+    cp -r "$ORGANIZED_LIBS_DIR/ios-arm64/include/"* "$FW_DIR/Headers/"
+    cp "${PUBLIC_HEADERS[@]}" "$FW_DIR/Headers/"
+
+    cat > "$FW_DIR/Modules/module.modulemap" << EOF
+framework module PoDoFo {
+${MODULE_HEADERS}    export *
+    link framework "PoDoFo"
     link "c++"
 }
 EOF
-done
 
-# 4. Assemble the XCFramework.
+    cat > "$FW_DIR/Info.plist" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>PoDoFo</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.podofo.PoDoFo</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>PoDoFo</string>
+    <key>CFBundlePackageType</key>
+    <string>FMWK</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>${PLATFORM_NAME}</string>
+    </array>
+    <key>MinimumOSVersion</key>
+    <string>${MIN_IOS_VERSION}</string>
+</dict>
+</plist>
+EOF
+}
+
+DEVICE_FW="$OUTPUT_DIR/platform/ios-arm64/PoDoFo.framework"
+SIM_FW="$OUTPUT_DIR/platform/ios-simulator/PoDoFo.framework"
+make_framework "$DEVICE_FW" iPhoneOS
+make_framework "$SIM_FW" iPhoneSimulator
+
+cp "$OUTPUT_DIR/slice/ios-arm64/libPoDoFo.a" "$DEVICE_FW/PoDoFo"
+lipo -create \
+    "$OUTPUT_DIR/slice/ios-arm64-simulator/libPoDoFo.a" \
+    "$OUTPUT_DIR/slice/ios-x86_64-simulator/libPoDoFo.a" \
+    -output "$SIM_FW/PoDoFo"
+
+# 3. Assemble the XCFramework.
 echo "=== Creating XCFramework ==="
 rm -rf "$OUTPUT_DIR/PoDoFo.xcframework"
 xcodebuild -create-xcframework \
-    -library "$OUTPUT_DIR/platform/ios-arm64/libPoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-arm64/include" \
-    -library "$OUTPUT_DIR/platform/ios-simulator/libPoDoFo.a" -headers "$OUTPUT_DIR/platform/ios-simulator/include" \
+    -framework "$DEVICE_FW" \
+    -framework "$SIM_FW" \
     -output "$OUTPUT_DIR/PoDoFo.xcframework"
 
 rm -rf "$OUTPUT_DIR/obj" "$OUTPUT_DIR/slice"

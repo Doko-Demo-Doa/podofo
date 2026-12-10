@@ -6,6 +6,21 @@ top of PoDoFo core. See `CHANGELOG.md` for core library changes.
 
 ## Unreleased
 
+### iOS XCFramework packaging
+- **Breaking (packaging):** wrapped each slice of `PoDoFo.xcframework` in a
+  static `PoDoFo.framework` bundle (`PoDoFo.framework/PoDoFo`,
+  `PoDoFo.framework/Headers/`, `PoDoFo.framework/Modules/module.modulemap`)
+  instead of a bare static-library slice (`libPoDoFo.a` + `Headers/module.modulemap`).
+  This avoids Xcode's `Multiple commands produce '.../include/module.modulemap'`
+  collision when used alongside other static-library XCFrameworks such as React
+  Native 0.88's `ReactNativeHeaders.xcframework`, while keeping Swift `import PoDoFo`
+  and Objective-C `@import PoDoFo;` working out of the box. ObjC/C++ consumers
+  should include headers with `<PoDoFo/PoDoFo.h>` or `<PoDoFo/PoDoFoWrapper.h>`
+- `Package.swift` (and the release workflow that regenerates it) now declares
+  `.iOS("16.3")` instead of `.iOS(.v17)`, matching the real minimum iOS version
+  (`std::to_chars` in Apple's libc++ needs 16.3). `.v17` also failed to parse
+  under `swift-tools-version:5.7`
+
 ### Signature verification consolidation
 - Fixed a compile error (`redefinition of 'PdfSignatureVerifyStatus'`) introduced
   while syncing from upstream: the fork's `PdfSignatureContents::VerifySignature()`
