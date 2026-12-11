@@ -123,7 +123,7 @@ function build() {
             --with-bzip2="$BZIP2_DIR/$SLICE"
 
         make clean
-        make install
+        make install CCexe="/usr/bin/cc"
 
         echo "Build completed for $SLICE"
     done

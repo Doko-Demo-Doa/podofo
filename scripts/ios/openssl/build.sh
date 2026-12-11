@@ -33,7 +33,9 @@ openssl_target_for_slice() {
         ios-arm64) echo "ios64-xcrun" ;;
         ios-arm64-simulator) echo "iossimulator-arm64-xcrun" ;;
         ios-x86_64-simulator) echo "iossimulator-x86_64-xcrun" ;;
-        *) echo "Error: unknown iOS slice '$1'" >&2; exit 1 ;;
+        macos-arm64) echo "darwin64-arm64-cc" ;;
+        macos-x86_64) echo "darwin64-x86_64-cc" ;;
+        *) echo "Error: unknown Apple slice '$1'" >&2; exit 1 ;;
     esac
 }
 
@@ -94,6 +96,7 @@ function build() {
 
         CC="$CC" \
         ./Configure "$TARGET" \
+            "$MIN_FLAG" \
             --prefix="$INSTALL_DIR/$SLICE" \
             --openssldir="$INSTALL_DIR/$SLICE" \
             no-shared \

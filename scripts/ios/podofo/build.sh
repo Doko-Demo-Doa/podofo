@@ -96,7 +96,7 @@ function build() {
         cmake "$BUILD_DIR/podofo" \
             -DCMAKE_TOOLCHAIN_FILE="$SCRIPT_DIR/../ios.toolchain.cmake" \
             -DPLATFORM="$IOS_CMAKE_PLATFORM" \
-            -DDEPLOYMENT_TARGET="$MIN_IOS_VERSION" \
+            -DDEPLOYMENT_TARGET="$SLICE_MIN_VERSION" \
             -DENABLE_BITCODE=OFF \
             -DENABLE_ARC=ON \
             -DCMAKE_BUILD_TYPE=Release \

@@ -2,24 +2,21 @@
 # Shared helpers sourced by every scripts/ios/<dep>/build.sh and
 # scripts/ios/podofo/build.sh. Not meant to be executed directly.
 #
-# This pipeline produces 3 build slices: one device slice and two simulator
-# slices. The two simulator slices are lipo'd together into a single fat
-# simulator library only at final XCFramework packaging time (in
-# scripts/ios/podofo-framework/build.sh) — every intermediate
-# dependency/PoDoFo build stays a plain single-arch cross-compile, same
-# mental model as the Android pipeline's per-ABI loop.
-IOS_SLICES=("ios-arm64" "ios-arm64-simulator" "ios-x86_64-simulator")
+# This pipeline produces 5 build slices: iOS device, two iOS simulator slices,
+# and two macOS slices (arm64 + x86_64). Simulator slices and macOS slices are
+# each lipo'd into a fat framework binary at final XCFramework packaging time
+# (in scripts/ios/podofo-framework/build.sh) - every intermediate
+# dependency/PoDoFo build stays a plain single-arch build, same mental model as
+# the Android pipeline's per-ABI loop.
+IOS_SLICES=("ios-arm64" "ios-arm64-simulator" "ios-x86_64-simulator" "macos-arm64" "macos-x86_64")
 
-# 16.3, not the more obvious 14.0 the reference repo uses: PoDoFo's own
-# PdfDeclarationsPrivate.cpp calls the floating-point overload of
-# std::to_chars, which Apple's libc++ marks unavailable before iOS 16.3 (the
-# integer overloads are fine on 14; the float one shipped later). Building
-# with a lower deployment target fails outright at compile time ("'to_chars'
-# is unavailable: introduced in iOS 16.3") rather than misbehaving at
-# runtime, so this is the actual minimum this fork's code supports on iOS,
-# not just a preference — found by attempting a real cross-compile at 14.0
-# first.
+# 16.3 on iOS / 13.3 on macOS: PoDoFo's own PdfDeclarationsPrivate.cpp calls
+# the floating-point overload of std::to_chars, which Apple's libc++ marks
+# unavailable before iOS 16.3 and macOS 13.3 (the integer overloads shipped
+# earlier; the float overload shipped later). Building with a lower deployment
+# target fails at compile time ("'to_chars' is unavailable").
 MIN_IOS_VERSION="${MIN_IOS_VERSION:-16.3}"
+MIN_MACOS_VERSION="${MIN_MACOS_VERSION:-13.3}"
 
 if command -v nproc >/dev/null 2>&1; then
     NPROC="$(nproc)"
@@ -103,6 +100,7 @@ ios_slice_env() {
             SDK="iphoneos"
             ARCH="arm64"
             HOST="arm64-apple-ios"
+            SLICE_MIN_VERSION="$MIN_IOS_VERSION"
             MIN_FLAG="-mios-version-min=$MIN_IOS_VERSION"
             IOS_CMAKE_PLATFORM="OS64"
             ;;
@@ -116,13 +114,14 @@ ios_slice_env() {
             # aborting configure before it even gets to compiling anything.
             # --host is only used by autoconf to decide "yes this is a cross
             # build" (any host/build mismatch triggers that) and to name
-            # Makefile variables — it has no effect on the actual compiler
+            # Makefile variables - it has no effect on the actual compiler
             # invocation, which is fully pinned below via CC/CFLAGS_ARCH
             # (-arch/-isysroot/-mios-simulator-version-min) regardless of
             # what this string says. A plain, already-valid Darwin triplet
             # is enough to satisfy config.sub while every real target detail
             # still comes from the explicit flags.
             HOST="aarch64-apple-darwin"
+            SLICE_MIN_VERSION="$MIN_IOS_VERSION"
             MIN_FLAG="-mios-simulator-version-min=$MIN_IOS_VERSION"
             IOS_CMAKE_PLATFORM="SIMULATORARM64"
             ;;
@@ -130,11 +129,28 @@ ios_slice_env() {
             SDK="iphonesimulator"
             ARCH="x86_64"
             HOST="x86_64-apple-darwin"
+            SLICE_MIN_VERSION="$MIN_IOS_VERSION"
             MIN_FLAG="-mios-simulator-version-min=$MIN_IOS_VERSION"
             IOS_CMAKE_PLATFORM="SIMULATOR64"
             ;;
+        macos-arm64)
+            SDK="macosx"
+            ARCH="arm64"
+            HOST="aarch64-apple-darwin"
+            SLICE_MIN_VERSION="$MIN_MACOS_VERSION"
+            MIN_FLAG="-mmacosx-version-min=$MIN_MACOS_VERSION"
+            IOS_CMAKE_PLATFORM="MAC_ARM64"
+            ;;
+        macos-x86_64)
+            SDK="macosx"
+            ARCH="x86_64"
+            HOST="x86_64-apple-darwin"
+            SLICE_MIN_VERSION="$MIN_MACOS_VERSION"
+            MIN_FLAG="-mmacosx-version-min=$MIN_MACOS_VERSION"
+            IOS_CMAKE_PLATFORM="MAC"
+            ;;
         *)
-            echo "Error: unknown iOS slice '$slice' (expected one of: ${IOS_SLICES[*]})" >&2
+            echo "Error: unknown Apple slice '$slice' (expected one of: ${IOS_SLICES[*]})" >&2
             exit 1
             ;;
     esac

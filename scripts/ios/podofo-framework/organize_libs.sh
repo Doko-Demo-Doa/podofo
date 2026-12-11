@@ -9,6 +9,9 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../common.sh"
+
 if [ $# -ne 10 ]; then
     echo "Error: Incorrect number of arguments"
     echo "Usage: $0 <brotli> <bzip2> <freetype> <harfbuzz> <libpng> <libxml2> <openssl> <podofo> <zlib> <target>"
@@ -26,9 +29,7 @@ PODOFO_DIR="$8"
 ZLIB_DIR="$9"
 TARGET_DIR="${10}"
 
-SLICES=("ios-arm64" "ios-arm64-simulator" "ios-x86_64-simulator")
-
-for SLICE in "${SLICES[@]}"; do
+for SLICE in "${IOS_SLICES[@]}"; do
     mkdir -p "$TARGET_DIR/$SLICE/lib" "$TARGET_DIR/$SLICE/include"
 
     cp "$PODOFO_DIR/$SLICE/lib/libpodofo.a" "$TARGET_DIR/$SLICE/lib/"

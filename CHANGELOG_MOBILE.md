@@ -6,7 +6,15 @@ top of PoDoFo core. See `CHANGELOG.md` for core library changes.
 
 ## Unreleased
 
-### iOS XCFramework packaging
+### iOS & macOS XCFramework packaging
+- Added universal macOS (`macos-arm64_x86_64`, minimum macOS 13.3) support to
+  `PoDoFo.xcframework` alongside `ios-arm64` and `ios-arm64_x86_64-simulator`,
+  and added `.macOS("13.3")` to `Package.swift` and the release workflow
+- Flattened PoDoFo's C++ headers (`3rdparty/`, `auxiliary/`, `main/`,
+  `optional/`, plus `podofo_cxx.h`) directly into `PoDoFo.framework/Headers/`
+  and guarded `PoDoFo.h` with `#ifdef __OBJC__` / `#elif defined(__cplusplus)`
+  so pure C++ consumers (`#include <podofo/podofo.h>`) work without extra `-I`
+  flags alongside Swift/ObjC (`import PoDoFo`)
 - **Breaking (packaging):** wrapped each slice of `PoDoFo.xcframework` in a
   static `PoDoFo.framework` bundle (`PoDoFo.framework/PoDoFo`,
   `PoDoFo.framework/Headers/`, `PoDoFo.framework/Modules/module.modulemap`)

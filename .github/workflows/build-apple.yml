@@ -1,4 +1,4 @@
-name: build-ios
+name: build-apple
 
 on:
   push:
@@ -13,21 +13,21 @@ on:
       - 'src/podofo/**'
       - 'src/wrapper/ios/**'
       - 'scripts/ios/**'
-      - '.github/workflows/build-ios.yml'
+      - '.github/workflows/build-apple.yml'
   pull_request:
     branches: [ master ]
     paths:
       - 'src/podofo/**'
       - 'src/wrapper/ios/**'
       - 'scripts/ios/**'
-      - '.github/workflows/build-ios.yml'
+      - '.github/workflows/build-apple.yml'
   workflow_dispatch: {}
 
 permissions:
   contents: write  # only needed to create the GitHub Release for a tag push, and to commit the updated Package.swift checksum
 
 jobs:
-  build-ios-xcframework:
+  build-apple-xcframework:
     runs-on: macos-15
 
     steps:
@@ -109,6 +109,7 @@ jobs:
         run: |
           plutil -p build/ios/framework/PoDoFo.xcframework/Info.plist
           lipo -info build/ios/framework/PoDoFo.xcframework/ios-arm64_x86_64-simulator/PoDoFo.framework/PoDoFo
+          lipo -info build/ios/framework/PoDoFo.xcframework/macos-arm64_x86_64/PoDoFo.framework/PoDoFo
 
       - name: Zip XCFramework
         working-directory: build/ios/framework
@@ -195,7 +196,7 @@ jobs:
 
           let package = Package(
               name: "PoDoFo",
-              platforms: [ .iOS("16.3") ],
+              platforms: [ .iOS("16.3"), .macOS("13.3") ],
               products: [ .library(name: "PoDoFo", targets: ["PoDoFo"]) ],
               targets: [
                   .binaryTarget(

@@ -99,11 +99,11 @@ done
 #    together; the device slice stays single-arch.
 echo "=== Assembling platform frameworks ==="
 
-# Explicit header list rather than an umbrella header: the C++ headers
-# under Headers/podofo/ must stay outside the module (they can't be
-# imported by ObjC/Swift), which an umbrella header would warn about.
-# The explicit "link framework" is needed because any "link" declaration
-# disables clang's implicit framework autolinking.
+# Explicit header list rather than an umbrella header: the flattened C++
+# headers (podofo_cxx.h, 3rdparty/, auxiliary/, main/, optional/) must stay
+# outside the ObjC/Swift module, which an umbrella header would warn about
+# (-Wincomplete-umbrella). The explicit "link framework" is needed because
+# any "link" declaration disables clang's implicit framework autolinking.
 MODULE_HEADERS=""
 for h in "${PUBLIC_HEADERS[@]}"; do
     MODULE_HEADERS+="    header \"$(basename "$h")\""$'\n'
@@ -112,14 +112,38 @@ done
 make_framework() {
     local FW_DIR="$1"
     local PLATFORM_NAME="$2"
-    mkdir -p "$FW_DIR/Headers" "$FW_DIR/Modules"
+    local MIN_OS_VER="$3"
+    local CONTENT_DIR="$FW_DIR"
+    local PLIST_PATH="$FW_DIR/Info.plist"
 
-    # PoDoFo's C++ headers ship for C++ consumers (#include <PoDoFo/podofo/podofo.h>):
-    # they include each other with relative paths, so they resolve in place.
-    cp -r "$ORGANIZED_LIBS_DIR/ios-arm64/include/"* "$FW_DIR/Headers/"
-    cp "${PUBLIC_HEADERS[@]}" "$FW_DIR/Headers/"
+    # macOS frameworks require a versioned bundle layout (Versions/A/... with
+    # Resources/Info.plist and top-level symlinks); iOS frameworks are flat.
+    if [ "$PLATFORM_NAME" = "MacOSX" ]; then
+        CONTENT_DIR="$FW_DIR/Versions/A"
+        PLIST_PATH="$CONTENT_DIR/Resources/Info.plist"
+        mkdir -p "$CONTENT_DIR/Headers" "$CONTENT_DIR/Modules" "$CONTENT_DIR/Resources"
+        ln -sfn A "$FW_DIR/Versions/Current"
+        ln -sfn Versions/Current/Headers "$FW_DIR/Headers"
+        ln -sfn Versions/Current/Modules "$FW_DIR/Modules"
+        ln -sfn Versions/Current/Resources "$FW_DIR/Resources"
+        ln -sfn Versions/Current/PoDoFo "$FW_DIR/PoDoFo"
+    else
+        mkdir -p "$CONTENT_DIR/Headers" "$CONTENT_DIR/Modules"
+    fi
 
-    cat > "$FW_DIR/Modules/module.modulemap" << EOF
+    # Flatten PoDoFo's C++ headers directly into Headers/ (instead of
+    # Headers/podofo/) so Clang framework lookup for #include <podofo/...> on
+    # macOS's case-insensitive filesystem finds Headers/3rdparty, Headers/main,
+    # etc. The C++ podofo.h is copied as podofo_cxx.h so it doesn't collide
+    # with the ObjC/Swift umbrella PoDoFo.h (which dispatches to podofo_cxx.h
+    # in pure C++).
+    for subdir in 3rdparty auxiliary main optional; do
+        cp -r "$ORGANIZED_LIBS_DIR/ios-arm64/include/podofo/$subdir" "$CONTENT_DIR/Headers/"
+    done
+    cp "$ORGANIZED_LIBS_DIR/ios-arm64/include/podofo/podofo.h" "$CONTENT_DIR/Headers/podofo_cxx.h"
+    cp "${PUBLIC_HEADERS[@]}" "$CONTENT_DIR/Headers/"
+
+    cat > "$CONTENT_DIR/Modules/module.modulemap" << EOF
 framework module PoDoFo {
 ${MODULE_HEADERS}    export *
     link framework "PoDoFo"
@@ -127,7 +151,7 @@ ${MODULE_HEADERS}    export *
 }
 EOF
 
-    cat > "$FW_DIR/Info.plist" << EOF
+    cat > "$PLIST_PATH" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -153,7 +177,7 @@ EOF
         <string>${PLATFORM_NAME}</string>
     </array>
     <key>MinimumOSVersion</key>
-    <string>${MIN_IOS_VERSION}</string>
+    <string>${MIN_OS_VER}</string>
 </dict>
 </plist>
 EOF
@@ -161,14 +185,20 @@ EOF
 
 DEVICE_FW="$OUTPUT_DIR/platform/ios-arm64/PoDoFo.framework"
 SIM_FW="$OUTPUT_DIR/platform/ios-simulator/PoDoFo.framework"
-make_framework "$DEVICE_FW" iPhoneOS
-make_framework "$SIM_FW" iPhoneSimulator
+MACOS_FW="$OUTPUT_DIR/platform/macos/PoDoFo.framework"
+make_framework "$DEVICE_FW" iPhoneOS "$MIN_IOS_VERSION"
+make_framework "$SIM_FW" iPhoneSimulator "$MIN_IOS_VERSION"
+make_framework "$MACOS_FW" MacOSX "$MIN_MACOS_VERSION"
 
 cp "$OUTPUT_DIR/slice/ios-arm64/libPoDoFo.a" "$DEVICE_FW/PoDoFo"
 lipo -create \
     "$OUTPUT_DIR/slice/ios-arm64-simulator/libPoDoFo.a" \
     "$OUTPUT_DIR/slice/ios-x86_64-simulator/libPoDoFo.a" \
     -output "$SIM_FW/PoDoFo"
+lipo -create \
+    "$OUTPUT_DIR/slice/macos-arm64/libPoDoFo.a" \
+    "$OUTPUT_DIR/slice/macos-x86_64/libPoDoFo.a" \
+    -output "$MACOS_FW/Versions/A/PoDoFo"
 
 # 3. Assemble the XCFramework.
 echo "=== Creating XCFramework ==="
@@ -176,6 +206,7 @@ rm -rf "$OUTPUT_DIR/PoDoFo.xcframework"
 xcodebuild -create-xcframework \
     -framework "$DEVICE_FW" \
     -framework "$SIM_FW" \
+    -framework "$MACOS_FW" \
     -output "$OUTPUT_DIR/PoDoFo.xcframework"
 
 rm -rf "$OUTPUT_DIR/obj" "$OUTPUT_DIR/slice"
