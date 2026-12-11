@@ -162,7 +162,9 @@ jobs:
           # range addressing (no literal "/"), so no escaping is needed.
           cat > ios-section.md << 'EOF'
           <!-- ios-install-section:start -->
-          ### 📱 iOS — `PoDoFo.xcframework`
+          ### 📱 iOS & 🍏 macOS - `PoDoFo.xcframework`
+
+          Slices: iOS (`arm64`, min 16.3), iOS Simulator (`arm64`/`x86_64`, min 16.3), macOS (`arm64`/`x86_64`, min 13.3).
 
           SHA256: `PLACEHOLDER_CHECKSUM`
 
