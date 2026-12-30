@@ -5,9 +5,8 @@
 #include <podofo/private/PdfDeclarationsPrivate.h>
 #include "PdfFont.h"
 
-#include <utf8cpp/utf8.h>
-
 #include <podofo/private/PdfEncodingPrivate.h>
+#include <podofo/private/PdfCIDToGIDMap.h>
 #include <podofo/private/PdfStandard14FontData.h>
 #include <podofo/private/outstringstream.h>
 
@@ -32,6 +31,7 @@ using namespace PoDoFo;
 static double getGlyphLength(double glyphLength, const PdfTextState& state, bool ignoreCharSpacing);
 static string_view toString(PdfFontStretch stretch);
 static double getGlyphMedianWidth(const PdfFontMetrics& metrics, unsigned maxGlyphCount);
+static unsigned normalizeFontWeight(unsigned weight);
 
 PdfFont::PdfFont(PdfDocument& doc, PdfFontType type, PdfFontMetricsConstPtr&& metrics,
         const PdfEncoding& encoding) :
@@ -481,7 +481,7 @@ void PdfFont::WriteDescriptors(PdfDictionary& fontDict, PdfDictionary& descripto
     if (GetType() == PdfFontType::Type3)
     {
         // ISO 32000-1:2008 "should be used for Type 3 fonts in Tagged PDF documents"
-        descriptorDict.AddKey("FontWeight"_n, static_cast<int64_t>(m_Metrics->GetWeight()));
+        descriptorDict.AddKey("FontWeight"_n, static_cast<int64_t>(normalizeFontWeight(m_Metrics->GetWeight())));
 
         PdfArray arr;
         arr.Reserve(6);
@@ -497,7 +497,7 @@ void PdfFont::WriteDescriptors(PdfDictionary& fontDict, PdfDictionary& descripto
     else
     {
         if ((weight = m_Metrics->GetWeightRaw()) > 0)
-            descriptorDict.AddKey("FontWeight"_n, static_cast<int64_t>(weight));
+            descriptorDict.AddKey("FontWeight"_n, static_cast<int64_t>(normalizeFontWeight((unsigned)weight)));
 
         PdfArray bbox;
         GetBoundingBox(bbox);
@@ -782,7 +782,11 @@ bool PdfFont::tryConvertToGIDs(const std::string_view& utf8Str, PdfGlyphAccess a
         auto& toUnicode = m_Encoding->GetToUnicodeMapSafe();
         while (it != end)
         {
-            char32_t cp = utf8::next(it, end);
+            char32_t cp = utls::NextCodePoint(it, end);
+            // Skip code points forbidden in text by PDF/A
+            if (PoDoFo::IsForbiddenTextCodePointPDFA(cp))
+                continue;
+
             PdfCharCode codeUnit;
             unsigned cid;
             unsigned gid;
@@ -820,7 +824,11 @@ bool PdfFont::tryConvertToGIDs(const std::string_view& utf8Str, PdfGlyphAccess a
         auto end = utf8Str.end();
         while (it != end)
         {
-            char32_t cp = utf8::next(it, end);
+            char32_t cp = utls::NextCodePoint(it, end);
+            // Skip code points forbidden in text by PDF/A
+            if (PoDoFo::IsForbiddenTextCodePointPDFA(cp))
+                continue;
+
             unsigned gid;
             if (!m_Metrics->TryGetGID(cp, gid))
             {
@@ -1251,4 +1259,11 @@ double getGlyphMedianWidth(const PdfFontMetrics& metrics, unsigned maxGlyphCount
     size_t n = glyphWidths.size() / 2;
     std::nth_element(glyphWidths.begin(), glyphWidths.begin() + n, glyphWidths.end());
     return glyphWidths[n];
+}
+
+// ISO 32000-2:2020 "Table 120 - Entries common to all font descriptors": /FontWeight
+// shall be one of 100, 200, ..., 900, while the OpenType usWeightClass ranges 1-1000
+unsigned normalizeFontWeight(unsigned weight)
+{
+    return std::clamp((weight + 50) / 100 * 100, 100u, 900u);
 }

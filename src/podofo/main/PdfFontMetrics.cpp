@@ -6,6 +6,7 @@
 #include "PdfFontMetrics.h"
 
 #include <podofo/private/FreetypePrivate.h>
+#include <podofo/private/PdfCIDToGIDMap.h>
 #ifdef PODOFO_ENABLE_AFDKO
 #include <podofo/private/FontUtilsAFDKO.h>
 #endif
@@ -731,8 +732,8 @@ PdfCIDToGIDMapConstPtr PdfEncodingMapSimple::GetIntrinsicCIDToGIDMap(const PdfDi
             // WinAnsiEncoding, or if the font descriptor’s Nonsymbolic flag is set,
             // the PDF processor shall create a table that maps from character codes
             // to glyph names"
-            if (typeid(baseEncoding) == typeid(PdfWinAnsiEncoding) 
-                || typeid(baseEncoding) == typeid(PdfMacRomanEncoding)
+            if (typeid(*baseEncoding) == typeid(PdfWinAnsiEncoding)
+                || typeid(*baseEncoding) == typeid(PdfMacRomanEncoding)
                 || (metrics.GetFlags() & PdfFontDescriptorFlags::NonSymbolic) != PdfFontDescriptorFlags::None)
             {
                 return getIntrinsicCIDToGIDMapTrueType(face, *baseEncoding, differences);
@@ -787,7 +788,7 @@ PdfCIDToGIDMapConstPtr getIntrinsicCIDToGIDMapType1(FT_Face face, const PdfEncod
         }
 
         // "A Type 1 font program’s glyph descriptions are keyed by glyph names, not by character codes"
-        index = FT_Get_Name_Index(face, name->GetString().data());
+        index = FT_Get_Name_Index(face, name->GetRawData().data());
         if (index == 0)
             continue;
 
@@ -832,7 +833,7 @@ PdfCIDToGIDMapConstPtr getIntrinsicCIDToGIDMapTrueType(FT_Face face, const PdfEn
 
     // Iterate all the codes of the encoding
     CIDToGIDMap map;
-    const PdfName* name = nullptr;
+    const PdfName* name;
     CodePointSpan codePoints;
     unique_ptr<PdfNameHashMap<unsigned>> fontPostMap;
     PdfNameHashMap<unsigned>::const_iterator found;
@@ -843,6 +844,8 @@ PdfCIDToGIDMapConstPtr getIntrinsicCIDToGIDMapTrueType(FT_Face face, const PdfEn
     // Iterate all the range, as the base encoding may be narrow
     for (unsigned code = 0; code <= 0xFFU; code++)
     {
+        name = nullptr;
+
         // If there's a difference, use that instead
         if (differences == nullptr || !differences->TryGetMappedName((unsigned char)code, name, codePoints))
         {
@@ -858,14 +861,21 @@ PdfCIDToGIDMapConstPtr getIntrinsicCIDToGIDMapTrueType(FT_Face face, const PdfEn
             }
         }
 
-        if (codePoints.GetSize() != 1)
+        // Names with a suffix (eg. "a.sc") are not in the AGL and their code point is the
+        // one of the plain glyph, so they must be looked up directly in the "post" table
+        if (codePoints.GetSize() != 1
+            || (name != nullptr && name->GetString().find('.') != string_view::npos))
+        {
             goto TryPost;
+        }
 
         // "Finally, the Unicode value shall be mapped to a glyph description according to the (x, y) subtable"
-        if (inverseUnicodeMap == nullptr || !inverseUnicodeMap->TryGetCharCode(codePoints, charCode))
+        if (inverseUnicodeMap == nullptr)
             index = FT_Get_Char_Index(face, *codePoints);
-        else
+        else if (inverseUnicodeMap->TryGetCharCode(codePoints, charCode))
             index = FT_Get_Char_Index(face, charCode.Code);
+        else
+            index = 0; // The character is not in the Mac OS encoding
 
         if (index != 0)
         {

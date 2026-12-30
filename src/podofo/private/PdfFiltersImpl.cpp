@@ -240,7 +240,7 @@ private:
 #pragma region PdfHexFilter
 
 PdfHexFilter::PdfHexFilter()
-    : m_DecodedByte(0), m_Low(true), m_EndReached(false)
+    : m_DecodedByte(0), m_ReadingLow(false), m_EndReached(false)
 {
 }
 
@@ -258,7 +258,7 @@ void PdfHexFilter::EncodeBlockImpl(const char* buffer, size_t len)
 void PdfHexFilter::BeginDecodeImpl(const PdfDictionary*)
 {
     m_DecodedByte = 0;
-    m_Low = true;
+    m_ReadingLow = false;
     m_EndReached = false;
 }
 
@@ -282,17 +282,17 @@ void PdfHexFilter::DecodeBlockImpl(const char* buffer, size_t len)
         if (!utls::TryGetHexValue(buffer[i], val))
             continue;
 
-        if (m_Low)
+        if (m_ReadingLow)
         {
-            m_DecodedByte = (char)val;
-            m_Low = false;
+            m_DecodedByte = (char)((m_DecodedByte << 4) | val);
+            m_ReadingLow = false;
+
+            GetStream().Write(m_DecodedByte);
         }
         else
         {
-            m_DecodedByte = (char)((m_DecodedByte << 4) | val);
-            m_Low = true;
-
-            GetStream().Write(m_DecodedByte);
+            m_DecodedByte = (char)val;
+            m_ReadingLow = true;
         }
     }
 }
@@ -301,7 +301,7 @@ void PdfHexFilter::EndDecodeImpl()
 {
     // An odd number of digits was read: the
     // missing last one is assumed to be 0
-    if (!m_Low)
+    if (m_ReadingLow)
         GetStream().Write((char)(m_DecodedByte << 4));
 }
 
@@ -481,16 +481,25 @@ void PdfAscii85Filter::WidePut(unsigned tuple, int bytes) const
 #pragma endregion PdfFlateFilter
 
 PdfFlateFilter::PdfFlateFilter()
-    : m_buffer{ }, m_stream{ } { }
+    : m_buffer{ }, m_stream{ }, m_streamState(StreamState::None) { }
+
+PdfFlateFilter::~PdfFlateFilter()
+{
+    // A failed encoding or decoding is not ended by EndEncodeImpl()/EndDecodeImpl()
+    endStream();
+}
 
 void PdfFlateFilter::BeginEncodeImpl()
 {
+    endStream();
     m_stream.zalloc = Z_NULL;
     m_stream.zfree = Z_NULL;
     m_stream.opaque = Z_NULL;
 
-    if (deflateInit(&m_stream, Z_DEFAULT_COMPRESSION))
+    if (deflateInit(&m_stream, Z_DEFAULT_COMPRESSION) != Z_OK)
         PODOFO_RAISE_ERROR(PdfErrorCode::FlateError);
+
+    m_streamState = StreamState::Deflating;
 }
 
 void PdfFlateFilter::EncodeBlockImpl(const char* buffer, size_t len)
@@ -535,19 +544,22 @@ void PdfFlateFilter::EncodeBlockInternal(const char* buffer, size_t len, int nMo
 void PdfFlateFilter::EndEncodeImpl()
 {
     this->EncodeBlockInternal(nullptr, 0, Z_FINISH);
-    deflateEnd(&m_stream);
+    endStream();
 }
 
 void PdfFlateFilter::BeginDecodeImpl(const PdfDictionary* decodeParms)
 {
+    endStream();
     m_stream.zalloc = Z_NULL;
     m_stream.zfree = Z_NULL;
     m_stream.opaque = Z_NULL;
 
-    m_Predictor = PdfPredictorDecoder::Create(decodeParms);
-
     if (inflateInit(&m_stream) != Z_OK)
         PODOFO_RAISE_ERROR(PdfErrorCode::FlateError);
+
+    m_streamState = StreamState::Inflating;
+    // NOTE: Created last: a failed init leaves no predictor, and if this throws the stream is still ended
+    m_Predictor = PdfPredictorDecoder::Create(decodeParms);
 }
 
 void PdfFlateFilter::DecodeBlockImpl(const char* buffer, size_t len)
@@ -570,8 +582,6 @@ void PdfFlateFilter::DecodeBlockImpl(const char* buffer, size_t len)
             {
             FlateError:
                 PoDoFo::LogMessage(PdfLogSeverity::Error, "Flate Decoding Error from ZLib: {}", flateErr);
-                (void)inflateEnd(&m_stream);
-
                 PODOFO_RAISE_ERROR(PdfErrorCode::FlateError);
             }
             case Z_DATA_ERROR:
@@ -614,8 +624,25 @@ void PdfFlateFilter::DecodeBlockImpl(const char* buffer, size_t len)
 
 void PdfFlateFilter::EndDecodeImpl()
 {
-    (void)inflateEnd(&m_stream);
-    m_Predictor.reset();
+    endStream();
+}
+
+void PdfFlateFilter::endStream()
+{
+    switch (m_streamState)
+    {
+        case StreamState::None:
+            return;
+        case StreamState::Deflating:
+            (void)deflateEnd(&m_stream);
+            break;
+        case StreamState::Inflating:
+            (void)inflateEnd(&m_stream);
+            m_Predictor.reset();
+            break;
+    }
+
+    m_streamState = StreamState::None;
 }
 
 #pragma endregion // PdfFlateFilter
@@ -623,7 +650,7 @@ void PdfFlateFilter::EndDecodeImpl()
 #pragma region PdfRLEFilter
 
 PdfRLEFilter::PdfRLEFilter()
-    : m_CodeLen(0), m_AwaitingControlByte(true)
+    : m_CodeLen(0), m_AwaitingControlByte(true), m_endReached(false)
 {
 }
 
@@ -636,12 +663,13 @@ void PdfRLEFilter::BeginDecodeImpl(const PdfDictionary*)
 {
     m_CodeLen = 0;
     m_AwaitingControlByte = true;
+    m_endReached = false;
 }
 
 void PdfRLEFilter::DecodeBlockImpl(const char* buffer, size_t len)
 {
     // See ISO 32000-2:2020, 7.4.5 "RunLengthDecode filter"
-    while (len-- != 0)
+    while (len-- != 0 && !m_endReached)
     {
         if (m_AwaitingControlByte)
         {
@@ -651,6 +679,7 @@ void PdfRLEFilter::DecodeBlockImpl(const char* buffer, size_t len)
             if (m_CodeLen == 128)
             {
                 // EOD marker
+                m_endReached = true;
                 break;
             }
             else if (m_CodeLen <= 127)
@@ -704,9 +733,15 @@ PdfLZWFilter::PdfLZWFilter() :
     m_mask(0),
     m_code_len(0),
     m_character(0),
-    m_First(false)
+    m_codeBuff(0),
+    m_codeBuffSize(0),
+    m_old(0),
+    m_endReached(false)
 {
 }
+
+// NOTE: Defined here, where PdfPredictorDecoder is complete for the unique_ptr
+PdfLZWFilter::~PdfLZWFilter() { }
 
 void PdfLZWFilter::EncodeBlockImpl(const char*, size_t)
 {
@@ -718,8 +753,10 @@ void PdfLZWFilter::BeginDecodeImpl(const PdfDictionary* decodeParms)
     m_mask = 0;
     m_code_len = 9;
     m_character = 0;
-
-    m_First = true;
+    m_codeBuff = 0;
+    m_codeBuffSize = 0;
+    m_old = 0;
+    m_endReached = false;
 
     m_Predictor = PdfPredictorDecoder::Create(decodeParms);
 
@@ -728,40 +765,32 @@ void PdfLZWFilter::BeginDecodeImpl(const PdfDictionary* decodeParms)
 
 void PdfLZWFilter::DecodeBlockImpl(const char* buffer, size_t len)
 {
-    unsigned buffer_size = 0;
     const unsigned buffer_max = 24;
 
-    uint32_t old = 0;
     uint32_t code = 0;
-    uint32_t codeBuff = 0;
 
     TLzwItem item;
 
     vector<unsigned char> data;
-    if (m_First)
-    {
-        m_character = *buffer;
-        m_First = false;
-    }
 
-    while (len != 0)
+    while (len != 0 && !m_endReached)
     {
         // Fill the buffer
-        while (buffer_size <= (buffer_max - 8) && len)
+        while (m_codeBuffSize <= (buffer_max - 8) && len)
         {
-            codeBuff <<= 8;
-            codeBuff |= static_cast<uint32_t>(static_cast<unsigned char>(*buffer));
-            buffer_size += 8;
+            m_codeBuff <<= 8;
+            m_codeBuff |= static_cast<uint32_t>(static_cast<unsigned char>(*buffer));
+            m_codeBuffSize += 8;
 
             buffer++;
             len--;
         }
 
         // read from the buffer
-        while (buffer_size >= m_code_len)
+        while (m_codeBuffSize >= m_code_len)
         {
-            code = (codeBuff >> (buffer_size - m_code_len)) & PdfLZWFilter::s_masks[m_mask];
-            buffer_size -= m_code_len;
+            code = (m_codeBuff >> (m_codeBuffSize - m_code_len)) & PdfLZWFilter::s_masks[m_mask];
+            m_codeBuffSize -= m_code_len;
 
             if (code == PdfLZWFilter::s_clear)
             {
@@ -772,6 +801,7 @@ void PdfLZWFilter::DecodeBlockImpl(const char* buffer, size_t len)
             }
             else if (code == PdfLZWFilter::s_eod)
             {
+                m_endReached = true;
                 len = 0;
                 break;
             }
@@ -779,11 +809,11 @@ void PdfLZWFilter::DecodeBlockImpl(const char* buffer, size_t len)
             {
                 if (code >= m_table.size())
                 {
-                    if (old >= m_table.size())
+                    if (m_old >= m_table.size())
                     {
                         PODOFO_RAISE_ERROR(PdfErrorCode::ValueOutOfRange);
                     }
-                    data = m_table[old].value;
+                    data = m_table[m_old].value;
                     data.push_back(m_character);
                 }
                 else
@@ -796,8 +826,8 @@ void PdfLZWFilter::DecodeBlockImpl(const char* buffer, size_t len)
                     GetStream().Write(reinterpret_cast<char*>(data.data()), data.size());
 
                 m_character = data[0];
-                if (old < m_table.size()) // fix the first loop
-                    data = m_table[old].value;
+                if (m_old < m_table.size()) // fix the first loop
+                    data = m_table[m_old].value;
                 data.push_back(m_character);
 
                 // A stream without clear codes must not grow the table without bound
@@ -807,7 +837,7 @@ void PdfLZWFilter::DecodeBlockImpl(const char* buffer, size_t len)
                     m_table.push_back(item);
                 }
 
-                old = code;
+                m_old = code;
 
                 switch (m_table.size())
                 {

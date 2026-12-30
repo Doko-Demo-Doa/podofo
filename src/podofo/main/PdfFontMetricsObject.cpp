@@ -212,18 +212,19 @@ PdfFontMetricsObject::PdfFontMetricsObject(const PdfDictionary& fontDict,
             vector<double> widths;
             while (pos < widthsArr.GetSize())
             {
-                int64_t start = widthsArr.MustFindAt(pos++).GetNumberLenient();
+                int64_t start;
+                if (!widthsArr.MustFindAt(pos++).TryGetNumberLenient(start)
+                    || start < 0 || start > MAX_CID)
+                {
+                    // Invalid starting CID, stop parsing
+                    break;
+                }
+
                 auto second = widthsArr.FindAt(pos);
                 if (second == nullptr)
                 {
                     // The reference is dangling: we can't tell the entry
                     // format anymore, so stop parsing here
-                    break;
-                }
-
-                if (start < 0 || start > MAX_CID)
-                {
-                    // Invalid starting CID, stop parsing
                     break;
                 }
 
@@ -247,11 +248,12 @@ PdfFontMetricsObject::PdfFontMetricsObject(const PdfDictionary& fontDict,
                 }
                 else
                 {
-                    int64_t end = widthsArr.MustFindAt(pos++).GetNumberLenient();
+                    int64_t end;
+                    bool validEnd = widthsArr.MustFindAt(pos++).TryGetNumberLenient(end);
                     double width = widthsArr.FindAtAsSafe<double>(pos++, 0) * m_Matrix[0];
-                    if (end < start)
+                    if (!validEnd || end < start)
                     {
-                        // Malformed descending range, skip it
+                        // Invalid ending CID or descending range, skip it
                         continue;
                     }
 
@@ -361,7 +363,13 @@ PdfFontMetricsObject::PdfFontMetricsObject(const PdfDictionary& fontDict,
         // NOTE2: Found a document with "/FontWeight 400.0"
         // which is parsed correctly by Adobe Acrobat so just
         // read the value as double
-        m_Weight = static_cast<short>(descriptorDict->FindKeyAsSafe<double>("FontWeight", -1));
+        // NOTE3: Accept the OpenType usWeightClass range 1-1000, as producers often
+        // copy it here, even if ISO 32000-2:2020 allows only 100, 200, ..., 900
+        double weight = descriptorDict->FindKeyAsSafe<double>("FontWeight", -1);
+        if (weight >= 1 && weight <= 1000)
+            m_Weight = static_cast<short>(weight);
+        else
+            m_Weight = -1;
         m_Leading = descriptorDict->FindKeyAsSafe<double>("Leading", -1) * m_Matrix[3];
         m_XHeight = descriptorDict->FindKeyAsSafe<double>("XHeight", -1) * m_Matrix[3];
         m_StemH = descriptorDict->FindKeyAsSafe<double>("StemH", -1) * m_Matrix[3];
@@ -398,7 +406,8 @@ PdfFontMetricsObject::PdfFontMetricsObject(const PdfDictionary& fontDict,
         }
     }
 
-    m_LineSpacing = m_Ascent + m_Descent;
+    // NOTE: /Descent is negative
+    m_LineSpacing = m_Ascent - m_Descent;
 
     // Try to fine some sensible values
     m_UnderlineThickness = 1.0;
@@ -484,7 +493,7 @@ void PdfFontMetricsObject::ExportType3GlyphData(PdfDictionary& fontDict, cspan<s
                 obj = &newObject;
             }
 
-            dstCharProcs.AddKeyIndirect(glyphs[i], *obj);
+            dstCharProcs.AddKeyIndirect(PdfName::FromRaw(glyphs[i]), *obj);
         }
     }
     fontDict.AddKeyIndirect("CharProcs"_n, charProcs);

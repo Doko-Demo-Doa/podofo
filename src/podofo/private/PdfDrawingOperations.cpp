@@ -13,8 +13,12 @@ constexpr unsigned BEZIER_POINTS = 13;
 // 4/3 * (1-cos 45<-,A0<-(B)/sin 45<-,A0<-(B = 4/3 * sqrt(2) - 1
 constexpr double ARC_MAGIC = 0.552284749;
 
+// Smaller angles are considered null when drawing arcs
+constexpr double ANGLE_EPSILON = 1e-9;
+
 static void convertRectToBezier(double x, double y, double width, double height, double pointsX[], double pointsY[]);
 static void writeColorComponents(PdfStringStream& stream, const cspan<double>& components);
+static void writeName(PdfStringStream& stream, const PdfName& name);
 static double normalizeAngle(double alpha);
 static void getCirclePoint(double cx, double cy, double radius, double alpha, double& x, double& y);
 static void getArcBezierControlPoints(double cx, double cy, double x0, double y0, double x3, double y3,
@@ -31,14 +35,28 @@ void PoDoFo::WriteArcTo(PdfStringStream& stream, double x0, double y0, double x1
     double x1_2 = x2 - x1;
     double y1_2 = y2 - y1;
 
-    // Compute the tangent points
     double norm1 = std::sqrt(x1_0 * x1_0 + y1_0 * y1_0);
     double norm2 = std::sqrt(x1_2 * x1_2 + y1_2 * y1_2);
 
-    double x1t = x1 + x1_0 / norm1 * radius;
-    double y1t = y1 + y1_0 / norm1 * radius;
-    double x2t = x1 + x1_2 / norm2 * radius;
-    double y2t = y1 + y1_2 / norm2 * radius;
+    // Like HTML5 canvas, draw a line to (x1, y1) when coincident
+    // or collinear points or a zero radius define no arc
+    double cross = std::abs(x1_0 * y1_2 - y1_0 * x1_2);
+    if (radius == 0 || cross <= ANGLE_EPSILON * norm1 * norm2)
+    {
+        PoDoFo::WriteOperator_l(stream, x1, y1);
+        currP.X = x1;
+        currP.Y = y1;
+        return;
+    }
+
+    // Compute the tangent points. Their distance from (x1, y1) is
+    // radius / tan(angle / 2), for the angle of the corner
+    double angle = std::atan2(cross, x1_0 * x1_2 + y1_0 * y1_2);
+    double distance = radius / std::tan(angle / 2);
+    double x1t = x1 + x1_0 / norm1 * distance;
+    double y1t = y1 + y1_0 / norm1 * distance;
+    double x2t = x1 + x1_2 / norm2 * distance;
+    double y2t = y1 + y1_2 / norm2 * distance;
 
     // Compute a two-point form -(y2–y1)*(x-x1) + (x2-x1)*(y-y1) = 0 and
     // then find the equation of perpendicular on the point (x1,y1) with b*x - a*y + a * y1 − b * x1 = 0
@@ -77,19 +95,33 @@ void PoDoFo::WriteArcTo(PdfStringStream& stream, double x0, double y0, double x1
 
 // https://hepunx.rl.ac.uk/~adye/psdocs/ref/PSL2a.html#arc
 void PoDoFo::WriteArc(PdfStringStream& stream, double x, double y, double radius,
-    double startAngle, double endAngle, bool clockWise, Vector2& currP)
+    double startAngle, double endAngle, bool clockWise, bool startSubpath, Vector2& currP)
 {
-    startAngle = normalizeAngle(startAngle);
-    endAngle = normalizeAngle(endAngle);
-    double angleDiff = endAngle - startAngle;
-    if (!clockWise)
+    // As in the HTML5 canvas, the arc always ends at endAngle and it's a full
+    // circle when the angles span 2*pi or more in the drawing direction
+    double angleDiff = clockWise ? startAngle - endAngle : endAngle - startAngle;
+    if (angleDiff >= 2 * numbers::pi)
+        angleDiff = 2 * numbers::pi;
+    else
+        angleDiff = normalizeAngle(angleDiff);
+
+    // Control points can't be reliably computed for negligible angles,
+    // eg. left by rounding: draw no curves
+    if (angleDiff < ANGLE_EPSILON)
+        angleDiff = 0;
+
+    if (clockWise)
         angleDiff = -angleDiff;
 
     unsigned subArcCount = (unsigned)std::ceil(std::abs(angleDiff) / (numbers::pi / 2));
     double x0;
     double y0;
     getCirclePoint(x, y, radius, startAngle, x0, y0);
-    PoDoFo::WriteOperator_l(stream, x0, y0);
+    if (startSubpath)
+        //  ISO 32000-2:2020( 8.5.2 Path construction operators "... there is then no current path until a new one is begun with the m"
+        PoDoFo::WriteOperator_m(stream, x0, y0);
+    else
+        PoDoFo::WriteOperator_l(stream, x0, y0);
 
     double angleStep = angleDiff / subArcCount;
     double angleOffset = startAngle;
@@ -264,40 +296,50 @@ void PoDoFo::WriteOperator_WStar(PdfStringStream& stream)
     stream << "W*\n";
 }
 
-void PoDoFo::WriteOperator_MP(PdfStringStream& stream, const string_view& tag)
+void PoDoFo::WriteOperator_MP(PdfStringStream& stream, const PdfName& tag)
 {
-    stream << '/' << tag << " MP\n";
+    writeName(stream, tag);
+    stream << " MP\n";
 }
 
-void PoDoFo::WriteOperator_DP(PdfStringStream& stream, const string_view& tag, const PdfDictionary& properties)
+void PoDoFo::WriteOperator_DP(PdfStringStream& stream, const PdfName& tag, const PdfDictionary& properties)
 {
     charbuff buffer;
-    stream << '/' << tag << ' ';
-    properties.Write(stream, PdfWriteFlags::None, { }, buffer);
+    writeName(stream, tag);
+    stream << ' ';
+    properties.Write(stream, PdfWriteFlags::None, nullptr, buffer);
     stream << " DP\n";
 }
 
-void PoDoFo::WriteOperator_DP(PdfStringStream& stream, const string_view& tag, const string_view& propertyDictName)
+void PoDoFo::WriteOperator_DP(PdfStringStream& stream, const PdfName& tag, const PdfName& propertyDictName)
 {
-    stream << '/' << tag << ' ' << '/' << propertyDictName << " DP\n";
+    writeName(stream, tag);
+    stream << ' ';
+    writeName(stream, propertyDictName);
+    stream << " DP\n";
 }
 
-void PoDoFo::WriteOperator_BMC(PdfStringStream& stream, const string_view& tag)
+void PoDoFo::WriteOperator_BMC(PdfStringStream& stream, const PdfName& tag)
 {
-    stream << '/' << tag << " BMC\n";
+    writeName(stream, tag);
+    stream << " BMC\n";
 }
 
-void PoDoFo::WriteOperator_BDC(PdfStringStream& stream, const string_view& tag, const PdfDictionary& properties)
+void PoDoFo::WriteOperator_BDC(PdfStringStream& stream, const PdfName& tag, const PdfDictionary& properties)
 {
     charbuff buffer;
-    stream << '/' << tag << ' ';
-    properties.Write(stream, PdfWriteFlags::None, { }, buffer);
+    writeName(stream, tag);
+    stream << ' ';
+    properties.Write(stream, PdfWriteFlags::None, nullptr, buffer);
     stream << " BDC\n";
 }
 
-void PoDoFo::WriteOperator_BDC(PdfStringStream& stream, const string_view& tag, const string_view& propertyDictName)
+void PoDoFo::WriteOperator_BDC(PdfStringStream& stream, const PdfName& tag, const PdfName& propertyDictName)
 {
-    stream << '/' << tag << ' ' << '/' << propertyDictName << " BDC\n";
+    writeName(stream, tag);
+    stream << ' ';
+    writeName(stream, propertyDictName);
+    stream << " BDC\n";
 }
 
 void PoDoFo::WriteOperator_EMC(PdfStringStream& stream)
@@ -360,9 +402,10 @@ void PoDoFo::WriteOperator_TL(PdfStringStream& stream, double leading)
     stream << leading << " TL\n";
 }
 
-void PoDoFo::WriteOperator_Tf(PdfStringStream& stream, const string_view& fontName, double fontSize)
+void PoDoFo::WriteOperator_Tf(PdfStringStream& stream, const PdfName& fontName, double fontSize)
 {
-    stream << '/' << fontName << ' ' << fontSize << " Tf\n";
+    writeName(stream, fontName);
+    stream << ' ' << fontSize << " Tf\n";
 }
 
 void PoDoFo::WriteOperator_Tw(PdfStringStream& stream, double wordSpace)
@@ -435,9 +478,10 @@ void PoDoFo::WriteOperator_d(PdfStringStream& stream, const cspan<double>& dashA
     stream << "] " << fase << " d\n";
 }
 
-void PoDoFo::WriteOperator_ri(PdfStringStream& stream, const string_view& intent)
+void PoDoFo::WriteOperator_ri(PdfStringStream& stream, const PdfName& intent)
 {
-    stream << '/' << intent << " ri\n";
+    writeName(stream, intent);
+    stream << " ri\n";
 }
 
 void PoDoFo::WriteOperator_i(PdfStringStream& stream, double flatness)
@@ -445,14 +489,16 @@ void PoDoFo::WriteOperator_i(PdfStringStream& stream, double flatness)
     stream << flatness << " i\n";
 }
 
-void PoDoFo::WriteOperator_gs(PdfStringStream& stream, const string_view& dictName)
+void PoDoFo::WriteOperator_gs(PdfStringStream& stream, const PdfName& dictName)
 {
-    stream << '/' << dictName << " gs\n";
+    writeName(stream, dictName);
+    stream << " gs\n";
 }
 
-void PoDoFo::WriteOperator_Do(PdfStringStream& stream, const string_view& xobjname)
+void PoDoFo::WriteOperator_Do(PdfStringStream& stream, const PdfName& xobjname)
 {
-    stream << '/' << xobjname << " Do\n";
+    writeName(stream, xobjname);
+    stream << " Do\n";
 }
 
 void PoDoFo::WriteOperator_cs(PdfStringStream& stream, PdfColorSpaceType colorSpace)
@@ -460,9 +506,10 @@ void PoDoFo::WriteOperator_cs(PdfStringStream& stream, PdfColorSpaceType colorSp
     stream << '/' << PoDoFo::ToString(colorSpace) << " cs\n";
 }
 
-void PoDoFo::WriteOperator_cs(PdfStringStream& stream, const string_view& name)
+void PoDoFo::WriteOperator_cs(PdfStringStream& stream, const PdfName& name)
 {
-    stream << '/' << name << " cs\n";
+    writeName(stream, name);
+    stream << " cs\n";
 }
 
 void PoDoFo::WriteOperator_CS(PdfStringStream& stream, PdfColorSpaceType colorSpace)
@@ -470,9 +517,10 @@ void PoDoFo::WriteOperator_CS(PdfStringStream& stream, PdfColorSpaceType colorSp
     stream << '/' << PoDoFo::ToString(colorSpace) << " CS\n";
 }
 
-void PoDoFo::WriteOperator_CS(PdfStringStream& stream, const string_view& name)
+void PoDoFo::WriteOperator_CS(PdfStringStream& stream, const PdfName& name)
 {
-    stream << '/' << name << " CS\n";
+    writeName(stream, name);
+    stream << " CS\n";
 }
 
 void PoDoFo::WriteOperator_sc(PdfStringStream& stream, const cspan<double>& components)
@@ -499,26 +547,30 @@ void PoDoFo::WriteOperator_SCN(PdfStringStream& stream, const cspan<double>& com
     stream << "SCN\n";
 }
 
-void PoDoFo::WriteOperator_scn(PdfStringStream& stream, const cspan<double>& components, const string_view& patternName)
+void PoDoFo::WriteOperator_scn(PdfStringStream& stream, const cspan<double>& components, const PdfName& patternName)
 {
     writeColorComponents(stream, components);
-    stream << '/' << patternName << " scn\n";
+    writeName(stream, patternName);
+    stream << " scn\n";
 }
 
-void PoDoFo::WriteOperator_SCN(PdfStringStream& stream, const cspan<double>& components, const string_view& patternName)
+void PoDoFo::WriteOperator_SCN(PdfStringStream& stream, const cspan<double>& components, const PdfName& patternName)
 {
     writeColorComponents(stream, components);
-    stream << '/' << patternName << " SCN\n";
+    writeName(stream, patternName);
+    stream << " SCN\n";
 }
 
-void PoDoFo::WriteOperator_scn(PdfStringStream& stream, const string_view& patternName)
+void PoDoFo::WriteOperator_scn(PdfStringStream& stream, const PdfName& patternName)
 {
-    stream << '/' << patternName << " scn\n";
+    writeName(stream, patternName);
+    stream << " scn\n";
 }
 
-void PoDoFo::WriteOperator_SCN(PdfStringStream& stream, const string_view& patternName)
+void PoDoFo::WriteOperator_SCN(PdfStringStream& stream, const PdfName& patternName)
 {
-    stream << '/' << patternName << " SCN\n";
+    writeName(stream, patternName);
+    stream << " SCN\n";
 }
 
 void PoDoFo::WriteOperator_G(PdfStringStream& stream, double gray)
@@ -551,9 +603,10 @@ void PoDoFo::WriteOperator_k(PdfStringStream& stream, double cyan, double magent
     stream << cyan << ' ' << magenta << ' ' << yellow << ' ' << black << " k\n";
 }
 
-void PoDoFo::WriteOperator_sh(PdfStringStream& stream, const string_view& shadingDictName)
+void PoDoFo::WriteOperator_sh(PdfStringStream& stream, const PdfName& shadingDictName)
 {
-    stream << '/' << shadingDictName << " sh\n";
+    writeName(stream, shadingDictName);
+    stream << " sh\n";
 }
 
 void PoDoFo::WriteOperator_BX(PdfStringStream& stream)
@@ -571,7 +624,7 @@ void PoDoFo::WriteOperator_Extension(PdfStringStream& stream, const string_view&
     charbuff buffer;
     for (unsigned i = 0; i < operands.size(); i++)
     {
-        operands[i].Write(stream, PdfWriteFlags::None, { }, buffer);
+        operands[i].Write(stream, PdfWriteFlags::None, nullptr, buffer);
         stream << ' ';
     }
 
@@ -653,16 +706,21 @@ void getCirclePoint(double xc, double yc, double radius, double alpha, double& x
     y = yc + radius * std::sin(alpha);
 }
 
-// Ref. https://stackoverflow.com/a/44829356/213871
+// Ref. Aleksas Riškus, "Approximation of a cubic Bezier curve by circular arcs
+// and vice versa", formula (9), as corrected in https://stackoverflow.com/a/44829356/213871
 void getArcBezierControlPoints(double xc, double yc, double x0, double y0, double x3, double y3, double& x1, double& y1, double& x2, double& y2)
 {
     double ax = x0 - xc;
     double ay = y0 - yc;
     double bx = x3 - xc;
     double by = y3 - yc;
-    double q1 = ax * ax + ay * ay;
-    double q2 = q1 + ax * bx + ay * by;
-    double k2 = (4 / 3.) * (sqrt(2 * q1 * q2) - q2) / (ax * by - ay * bx);
+    // The original formula is the following, which is 0/0 when the end points coincide:
+    //   q1 = ax * ax + ay * ay
+    //   q2 = q1 + ax * bx + ay * by
+    //   k2 = (4 / 3) * (sqrt(2 * q1 * q2) - q2) / (ax * by - ay * bx)
+    // Use the equivalent 4/3 * tan(angle / 4), for the signed angle between the radii
+    double angle = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+    double k2 = (4 / 3.) * std::tan(angle / 4);
 
     x1 = xc + ax - k2 * ay;
     y1 = yc + ay + k2 * ax;
@@ -688,4 +746,11 @@ void getControlPoint(double cx, double cy, double x0, double y0, double x2, doub
 
     x1 = (b0t * c2t - b2t * c0t) / (a0t * b2t - a2t * b0t);
     y1 = (c0t * a2t - c2t * a0t) / (a0t * b2t - a2t * b0t);
+}
+
+// Write the name escaped, so delimiters like '%' can't end it
+void writeName(PdfStringStream& stream, const PdfName& name)
+{
+    charbuff buffer;
+    name.Write(stream, PdfWriteFlags::None, nullptr, buffer);
 }

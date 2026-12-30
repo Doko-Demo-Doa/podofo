@@ -286,7 +286,7 @@ bool PoDoFo::CheckValidUTF8ToPdfDocEcondingChars(const string_view& view, bool& 
     auto end = view.end();
     while (it != end)
     {
-        cp = utf8::next(it, end);
+        cp = utls::NextCodePoint(it, end);
         unordered_map<char32_t, char>::const_iterator found;
         if (cp > 0xFFFF || (found = map.find(cp)) == map.end())
         {
@@ -337,7 +337,7 @@ bool PoDoFo::TryConvertUTF8ToPdfDocEncoding(const string_view& view, string& pdf
     auto end = view.end();
     while (it != end)
     {
-        cp = utf8::next(it, end);
+        cp = utls::NextCodePoint(it, end);
         unordered_map<char32_t, char>::const_iterator found;
         if (cp > 0xFFFF || (found = map.find(cp)) == map.end())
         {
@@ -403,6 +403,16 @@ bool PoDoFo::IsPdfDocEncodingEqualToString(string_view pdfDocEncoded, string_vie
     }
 
     return pos == utf8.length();
+}
+
+bool PoDoFo::IsValidTextCodePointPDFA(char32_t codePoint)
+{
+    return !IsForbiddenTextCodePointPDFA(codePoint) && utf8::internal::is_code_point_valid(codePoint);
+}
+
+bool PoDoFo::IsValidTextCodePoint(char32_t codePoint)
+{
+    return codePoint != U'\0' && codePoint != 0xFFFE && utf8::internal::is_code_point_valid(codePoint);
 }
 
 void PoDoFo::AppendCIDMappingEntriesTo(OutputStream& stream, const PdfCharCodeMap& charMap, charbuff& temp)
@@ -513,7 +523,8 @@ void PoDoFo::AppendToUnicodeEntriesTo(OutputStream& stream, const PdfCharCodeMap
                 }
 
                 it--;
-                if (code.Code > it->GetSrcCodeHi().Code)
+                if (it->SrcCodeLo.CodeSpaceSize != code.CodeSpaceSize
+                    || code.Code > it->GetSrcCodeHi().Code)
                 {
                     // The code is out of this range
                     continue;
@@ -639,7 +650,7 @@ bool PoDoFo::TryGetCodeReverseMap(const CodePointMapNode* node,
 {
     PODOFO_ASSERT(it != end);
     string_view::iterator curr;
-    codepoint codePoint = (codepoint)utf8::next(it, end);
+    codepoint codePoint = utls::NextCodePoint(it, end);
     node = findNode(node, codePoint);
     if (node == nullptr)
         goto NotFound;

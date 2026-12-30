@@ -9,6 +9,7 @@
 #include <thread>
 
 #include <podofo/private/FreetypePrivate.h>
+#include <podofo/private/PdfCIDToGIDMap.h>
 #ifdef PODOFO_ENABLE_AFDKO
 #include <podofo/private/FontUtilsAFDKO.h>
 #endif
@@ -306,6 +307,99 @@ startxref
     ASSERT_EQUAL(metrics.GetGlyphWidth(1114111, PdfGlyphAccess::ReadMetrics), 0.5);
 }
 
+TEST_CASE("TestCIDFontWidthsInvalidCIDs")
+{
+    // Replace the /W widths of the CIDs 71-86 with a range that has an invalid end,
+    // which is skipped, and with an invalid start, which stops the parsing.
+    // The length is the same, so the cross-reference table is still valid
+    constexpr string_view valid = " 296 468 534 268 256 496 253 819 547 510 524 511 371 367 305 531";
+    constexpr string_view invalid = "] 70 9999999999999999999.0 2000 9999999999999999999.0 84 900 87[";
+    static_assert(valid.size() == invalid.size());
+
+    string buffer;
+    TestUtils::ReadTestInputFileTo(buffer, "TemplateClearText.pdf");
+    buffer.replace(buffer.find(valid), valid.size(), invalid);
+    TestUtils::WriteTestOutputFileTo("TestCIDFontWidthsInvalidCIDs.pdf", buffer);
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(buffer);
+    auto& page = doc.GetPages().GetPageAt(0);
+    auto& fontObj = *page.GetResources().GetResource(PdfResourceType::Font, "C0_0");
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(fontObj, font));
+
+    // The page text is "Test": "T" and "e" have a width, "s" has the default one
+    auto& metrics = font->GetMetrics();
+    unsigned count = metrics.GetGlyphCount(PdfGlyphAccess::ReadMetrics);
+    REQUIRE(count == 71);
+    ASSERT_EQUAL(metrics.GetGlyphWidth(53, PdfGlyphAccess::ReadMetrics), 0.617);
+    ASSERT_EQUAL(metrics.GetGlyphWidth(70, PdfGlyphAccess::ReadMetrics), 0.425);
+    ASSERT_EQUAL(metrics.GetGlyphWidth(84, PdfGlyphAccess::ReadMetrics), 1);
+
+    vector<PdfTextEntry> entries;
+    page.ExtractTextTo(entries);
+    REQUIRE(entries.size() == 1);
+    REQUIRE(entries[0].Text == "Test");
+
+    // Save the widths as they were read: the text must have the same length
+    PdfArray widths;
+    for (unsigned i = 0; i < count; i++)
+        widths.Add(PdfObject(metrics.GetGlyphWidth(i, PdfGlyphAccess::ReadMetrics) * 1000));
+
+    PdfArray w;
+    w.Add(PdfObject(static_cast<int64_t>(0)));
+    w.Add(PdfObject(widths));
+    auto& descendantFonts = fontObj.GetDictionary().MustFindKey("DescendantFonts").GetArray();
+    descendantFonts.MustFindAt(0).GetDictionary().AddKey("W"_n, w);
+    auto parsedPath = TestUtils::GetTestOutputFilePath("TestCIDFontWidthsInvalidCIDs-Parsed.pdf");
+    doc.Save(parsedPath);
+
+    PdfMemDocument parsedDoc;
+    parsedDoc.Load(parsedPath);
+    vector<PdfTextEntry> parsedEntries;
+    parsedDoc.GetPages().GetPageAt(0).ExtractTextTo(parsedEntries);
+    REQUIRE(parsedEntries.size() == 1);
+    REQUIRE(parsedEntries[0].Text == "Test");
+    ASSERT_EQUAL(parsedEntries[0].Length, entries[0].Length);
+}
+TEST_CASE("TestExportCIDToGIDMap")
+{
+    PdfMemDocument doc;
+    auto& fontObj = doc.GetObjects().CreateDictionaryObject("Font"_n);
+    const PdfCIDToGIDMap map(CIDToGIDMap{ { 0, 5 }, { 1, 7 }, { 5, 9 } });
+    map.ExportTo(fontObj);
+
+    // Unmapped CIDs are filled with zeroes
+    auto data = fontObj.GetDictionary().MustFindKey("CIDToGIDMap").MustGetStream().GetCopy();
+    REQUIRE(data == "\x00\x05\x00\x07\x00\x00\x00\x00\x00\x00\x00\x09"sv);
+}
+
+TEST_CASE("TestObjectFontLineSpacing")
+{
+    // /Descent is negative: the line spacing is /Ascent - /Descent
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F1 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/Type0/BaseFont/Test/Encoding/Identity-H/DescendantFonts[5 0 R]>>endobj
+5 0 obj<</Type/Font/Subtype/CIDFontType2/BaseFont/Test/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 6 0 R/DW 1000>>endobj
+6 0 obj<</Type/FontDescriptor/FontName/Test/Flags 4/FontBBox[0 0 1000 1000]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 700/StemV 80>>endobj
+trailer<</Root 1 0 R/Size 7>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& resources = doc.GetPages().GetPageAt(0).GetResources();
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
+    auto& metrics = font->GetMetrics();
+    ASSERT_EQUAL(metrics.GetAscent(), 0.8);
+    ASSERT_EQUAL(metrics.GetDescent(), -0.2);
+    ASSERT_EQUAL(metrics.GetLineSpacing(), 1.0);
+}
+
 TEST_CASE("TestFontStretchString")
 {
     // /FontStretch is a string instead of a name
@@ -328,13 +422,34 @@ startxref
     REQUIRE(font->GetMetrics().GetFontStretch() == PdfFontStretch::Condensed);
 }
 
+TEST_CASE("TestFontWeightOutOfRange")
+{
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F1 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/TrueType/BaseFont/Test/Encoding/WinAnsiEncoding/FirstChar 32/LastChar 32/Widths[500]/FontDescriptor 5 0 R>>endobj
+5 0 obj<</Type/FontDescriptor/FontName/Test/Flags 32/FontWeight 1000000>>endobj
+trailer<</Root 1 0 R/Size 6>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& resources = doc.GetPages().GetPageAt(0).GetResources();
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
+    REQUIRE(font->GetMetrics().GetWeight() == 400);
+}
+
 TEST_CASE("TestTrueTypeHugeCmapRange")
 {
     // The embedded symbolic TrueType font's only cmap subtable is format 13
     // mapping the whole 32-bit range to a single glyph. Loading the font must
     // not enumerate billions of codes while building the builtin CID-to-GID map
     PdfMemDocument doc;
-    doc.Load(TestUtils::GetTestInputFilePath("Fonts", "HugeCmapRange.pdf"));
+    doc.Load(TestUtils::GetTestInputFilePath("HugeCmapRange.pdf"));
     auto& resources = doc.GetPages().GetPageAt(0).GetResources();
     unique_ptr<PdfFont> font;
     REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
@@ -347,13 +462,172 @@ TEST_CASE("TestTrueTypePostTableGlyphName")
     // "glyphone" in its post table, which /Differences maps code 65 to.
     // The post table lookup must resolve the name to the glyph
     PdfMemDocument doc;
-    doc.Load(TestUtils::GetTestInputFilePath("Fonts", "PostTableGlyphNames.pdf"));
+    doc.Load(TestUtils::GetTestInputFilePath("PostTableGlyphNames.pdf"));
     auto& resources = doc.GetPages().GetPageAt(0).GetResources();
     unique_ptr<PdfFont> font;
     REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
     unsigned gid;
     REQUIRE(font->TryGetGID(U'A', PdfGlyphAccess::FontProgram, gid));
     REQUIRE(gid == 1);
+}
+
+TEST_CASE("TestTrueTypePostTableIncompleteCmap")
+{
+    // The font has no /Differences and the "!" and "W" glyphs are missing
+    // in the cmap: each one must be looked up in the post table by its own name
+    PdfMemDocument doc;
+    doc.Load(TestUtils::GetTestInputFilePath("PostTableIncompleteCmap.pdf"));
+    auto& resources = doc.GetPages().GetPageAt(0).GetResources();
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'!', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 2);
+    REQUIRE(font->TryGetGID(U'W', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 4);
+    // There's no "Z" glyph in the font
+    REQUIRE(!font->TryGetGID(U'Z', PdfGlyphAccess::FontProgram, gid));
+}
+
+TEST_CASE("TestTrueTypeMacRomanCmap")
+{
+    // The font has just a (1, 0) Mac Roman cmap: the characters
+    // must be looked up there by their Mac Roman code
+    PdfMemDocument doc;
+    doc.Load(TestUtils::GetTestInputFilePath("TrueTypeMacRomanCmap.pdf"));
+    auto& resources = doc.GetPages().GetPageAt(0).GetResources();
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(*resources.GetResource(PdfResourceType::Font, "F1"), font));
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'\u00E6', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 9);
+    // U+00BE "threequarters" is not in Mac Roman, where 0xBE is the code of "ae"
+    REQUIRE(!font->TryGetGID(U'\u00BE', PdfGlyphAccess::FontProgram, gid));
+}
+
+TEST_CASE("TestTrueTypeWinAnsiWithoutSymbolicFlags")
+{
+    // The /WinAnsiEncoding is enough to map the codes to glyph
+    // names, also when the font is not flagged as non-symbolic
+    PdfMemDocument doc;
+    doc.Load(TestUtils::GetTestInputFilePath("PostTableGlyphNames.pdf"));
+    auto& fontObj = *doc.GetPages().GetPageAt(0).GetResources().GetResource(PdfResourceType::Font, "F1");
+    fontObj.GetDictionary().MustFindKey("FontDescriptor").GetDictionary().AddKey("Flags"_n, static_cast<int64_t>(0));
+    fontObj.GetDictionary().MustFindKey("Encoding").GetDictionary().AddKey("BaseEncoding"_n, "WinAnsiEncoding"_n);
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(fontObj, font));
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'A', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 1);
+}
+
+TEST_CASE("TestTrueTypeSuffixedGlyphName")
+{
+    // The font has both "Eng" (U+014A, "Ŋ"), which is in the cmap, and its variant
+    // "Eng.alt1": the latter must be looked up by name in the post table.
+    // NOTE: "Eng" is not in StandardEncoding, so only the variant maps to U+014A
+    PdfMemDocument doc;
+    doc.Load(TestUtils::GetTestInputFilePath("PostTableGlyphNames.pdf"));
+    auto& fontObj = *doc.GetPages().GetPageAt(0).GetResources().GetResource(PdfResourceType::Font, "F1");
+    string fontData;
+    TestUtils::ReadTestInputFileTo(fontData, "Fonts/NotoSans-Regular.ttf");
+    fontObj.GetDictionary().MustFindKey("FontDescriptor").GetDictionary().MustFindKey("FontFile2").MustGetStream().SetData(fontData);
+    PdfArray differences;
+    differences.Add(static_cast<int64_t>(65));
+    differences.Add(PdfName("Eng.alt1"));
+    fontObj.GetDictionary().MustFindKey("Encoding").GetDictionary().AddKey("Differences"_n, differences);
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(fontObj, font));
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'\u014A', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 1629);
+}
+
+TEST_CASE("TestTrueTypePostTableRawGlyphName")
+{
+    // Glyph names that are not valid UTF-8, both in the post
+    // table and in /Differences, are matched by their raw bytes
+    PdfMemDocument doc;
+    doc.Load(TestUtils::GetTestInputFilePath("PostTableGlyphNames.pdf"));
+    auto& fontObj = *doc.GetPages().GetPageAt(0).GetResources().GetResource(PdfResourceType::Font, "F1");
+    auto& stream = fontObj.GetDictionary().MustFindKey("FontDescriptor").GetDictionary().MustFindKey("FontFile2").MustGetStream();
+    auto fontData = stream.GetCopy();
+
+    // Synthetize a glyph name with a raw byte 0xA3 in the middle, which is not valid UTF-8
+    auto pos = fontData.find("glyphone");
+    REQUIRE(pos != string::npos);
+    fontData[pos + 5] = '\xA3';
+    stream.SetData(fontData);
+    PdfArray differences;
+    differences.Add(static_cast<int64_t>(65));
+    differences.Add(PdfName::FromEscaped("glyph#A3ne"));
+    fontObj.GetDictionary().MustFindKey("Encoding").GetDictionary().AddKey("Differences"_n, differences);
+
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(fontObj, font));
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'A', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 1);
+}
+
+TEST_CASE("TestType1SymbolicBuiltInEncoding")
+{
+    // The symbolic font has no /Encoding, so the code points come from the built-in
+    // encoding of the CFF, whose codes are not the Unicode code points of the glyphs
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F1 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/Type1/BaseFont/A/FontDescriptor 5 0 R>>endobj
+5 0 obj<</Type/FontDescriptor/FontName/A/Flags 4/FontBBox[0 0 1000 1000]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 700/StemV 80/FontFile3 6 0 R>>endobj
+6 0 obj<</Subtype/Type1C/Length 0>>stream
+endstream
+endobj
+trailer<</Root 1 0 R/Size 7>>
+startxref
+999999
+%%EOF)";
+
+    // Header, Name INDEX, Top DICT INDEX (charset, Encoding, CharStrings, Private),
+    // String INDEX ("g12"), Global Subr INDEX, charset (.notdef, space, quoteright, g12),
+    // Encoding (0x20, 0x92, 0x4D), CharStrings INDEX, Private DICT
+    const unsigned char cffData[] = {
+        0x01, 0x00, 0x04, 0x01,
+        0x00, 0x01, 0x01, 0x01, 0x02, 0x41,
+        0x00, 0x01, 0x01, 0x01, 0x1A,
+        0x1D, 0x00, 0x00, 0x00, 0x32, 0x0F,
+        0x1D, 0x00, 0x00, 0x00, 0x39, 0x10,
+        0x1D, 0x00, 0x00, 0x00, 0x3E, 0x11,
+        0x8D, 0x1D, 0x00, 0x00, 0x00, 0x4A, 0x12,
+        0x00, 0x01, 0x01, 0x01, 0x04, 'g', '1', '2',
+        0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x08, 0x01, 0x87,
+        0x00, 0x03, 0x20, 0x92, 0x4D,
+        0x00, 0x04, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0E, 0x0E, 0x0E, 0x0E,
+        0x8B, 0x14,
+    };
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    auto& fontObj = *doc.GetPages().GetPageAt(0).GetResources().GetResource(PdfResourceType::Font, "F1");
+    fontObj.GetDictionary().MustFindKey("FontDescriptor").GetDictionary().MustFindKey("FontFile3")
+        .MustGetStream().SetData(bufferview((const char*)cffData, sizeof(cffData)));
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(fontObj, font));
+    auto& toUnicode = font->GetEncoding().GetToUnicodeMapSafe();
+    CodePointSpan codePoints;
+    REQUIRE(toUnicode.TryGetCodePoints(PdfCharCode(0x92, 1), codePoints));
+    REQUIRE(*codePoints == U'\u2019');
+    unsigned gid;
+    REQUIRE(font->TryGetGID(U'\u2019', PdfGlyphAccess::FontProgram, gid));
+    REQUIRE(gid == 2);
+    // "g12" has no Unicode value
+    REQUIRE(!toUnicode.TryGetCodePoints(PdfCharCode(0x4D, 1), codePoints));
+    // Codes not in the built-in encoding fall back to StandardEncoding,
+    // except the ones undefined there
+    REQUIRE(toUnicode.TryGetCodePoints(PdfCharCode(0x41, 1), codePoints));
+    REQUIRE(*codePoints == U'A');
+    REQUIRE(!toUnicode.TryGetCodePoints(PdfCharCode(0x80, 1), codePoints));
 }
 
 TEST_CASE("TestType3ProxyFontMissingCharProc")
@@ -383,6 +657,45 @@ startxref
     BufferStreamDevice device(buffer);
     doc.Save(device);
     REQUIRE(proxy->GetDictionary().MustFindKey("CharProcs").GetDictionary().MustFindKey("A").HasStream());
+}
+
+TEST_CASE("TestType3ProxyFontRawGlyphNames")
+{
+    // The glyph names are invalid UTF-8, UTF-8 also valid in PdfDocEncoding,
+    // and UTF-8 with no PdfDocEncoding equivalent: all must be preserved
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F1 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/CharProcs<</a#A3 5 0 R/#C3#A9 5 0 R/#E4#B8#AD 5 0 R>>/Encoding<</Type/Encoding/Differences[0/a#A3/#C3#A9/#E4#B8#AD]>>/FirstChar 0/LastChar 2/Widths[1 1 1]>>endobj
+5 0 obj<</Length 6>>stream
+1 0 d0
+endstream
+endobj
+trailer<</Root 1 0 R/Size 6>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(doc.GetObjects().MustGetObject(PdfReference(4, 0)), font));
+    PdfFont* proxy;
+    REQUIRE(font->TryCreateProxyFont(proxy));
+    proxy->AddSubsetCIDs(PdfString::FromRaw(string_view("\0\1\2", 3)));
+    doc.GetFonts().EmbedFonts();
+
+    auto& differences = proxy->GetDictionary().MustFindKey("Encoding").GetDictionary().MustFindKey("Differences").GetArray();
+    auto& charProcs = proxy->GetDictionary().MustFindKey("CharProcs").GetDictionary();
+    constexpr string_view names[] = { "a\xA3"sv, "\xC3\xA9"sv, "\xE4\xB8\xAD"sv };
+    REQUIRE(differences.GetSize() == 4);
+    REQUIRE(charProcs.GetSize() == 3);
+    for (unsigned i = 0; i < std::size(names); i++)
+    {
+        REQUIRE(differences[i + 1].GetName().GetRawData() == names[i]);
+        REQUIRE(charProcs.MustFindKey(names[i]).MustGetStream().GetCopy() == "1 0 d0");
+    }
 }
 
 TEST_CASE("TestGetOrCreateFontFromBufferInvalid")
@@ -809,6 +1122,41 @@ TEST_CASE("TestAddSubsetCIDsWithoutSubsetting")
     REQUIRE(font->TryCreateProxyFont(PdfFontCreateFlags::DontSubset, proxy));
     REQUIRE(!proxy->IsSubsettingEnabled());
     proxy->AddSubsetCIDs(PdfString::FromRaw("TEST"));
+}
+
+TEST_CASE("TestToUnicodeReplacedCodes")
+{
+    // The glyph name "g0" has no Unicode value, so code 0 maps to U+0000,
+    // which the /ToUnicode written for the proxy font maps to U+FFFD
+    string_view pdf = R"(%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F1 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/CharProcs<</g0 5 0 R/A 5 0 R>>/Encoding<</Type/Encoding/Differences[0/g0/A]>>/FirstChar 0/LastChar 1/Widths[1 1]>>endobj
+5 0 obj<</Length 6>>stream
+1 0 d0
+endstream
+endobj
+trailer<</Root 1 0 R/Size 6>>
+startxref
+999999
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    unique_ptr<PdfFont> font;
+    REQUIRE(PdfFont::TryCreateFromObject(doc.GetObjects().MustGetObject(PdfReference(4, 0)), font));
+    PdfFont* proxy;
+    REQUIRE(font->TryCreateProxyFont(proxy));
+    proxy->AddSubsetCIDs(PdfString::FromRaw(string_view("\0\1", 2)));
+    doc.GetFonts().EmbedFonts();
+
+    auto toUnicode = PdfEncodingMapFactory::ParseCMapEncoding(proxy->GetDictionary().MustFindKey("ToUnicode"));
+    CodePointSpan codePoints;
+    REQUIRE(toUnicode->TryGetCodePoints(PdfCharCode(0, 1), codePoints));
+    REQUIRE(*codePoints == U'\uFFFD');
+    REQUIRE(toUnicode->TryGetCodePoints(PdfCharCode(1, 1), codePoints));
+    REQUIRE(*codePoints == U'A');
 }
 
 TEST_CASE("TestFontManagerAfterGarbageCollection")

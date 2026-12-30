@@ -296,6 +296,14 @@ namespace utls
 
     bool IsValidUtf8String(const std::string_view& str);
 
+    /// Decode the next code point of a UTF-8 string, advancing the iterator
+    /// @returns false if the sequence is not valid UTF-8
+    bool TryNextCodePoint(std::string_view::iterator& it, const std::string_view::iterator& end, char32_t& codePoint);
+
+    /// Decode the next code point of a UTF-8 string, advancing the iterator
+    /// @remarks It raises PdfErrorCode::InvalidInput if the sequence is not valid UTF-8
+    char32_t NextCodePoint(std::string_view::iterator& it, const std::string_view::iterator& end);
+
     bool IsStringDelimiter(char32_t ch);
 
     bool IsSpaceLikeChar(char32_t ch);
@@ -512,12 +520,9 @@ namespace utls
     /// @returns true if success, false if eof
     bool ReadChar(std::istream& stream, char& ch);
 
-    std::ifstream open_ifstream(const std::string_view& filename, std::ios_base::openmode mode);
-    std::ofstream open_ofstream(const std::string_view& filename, std::ios_base::openmode mode);
-    std::fstream open_fstream(const std::string_view& filename, std::ios_base::openmode mode);
-
     // NOTE: Never use this function unless you really want a C FILE descriptor,
-    // as in PdfImage.cpp . For all the other I/O, use an STL stream
+    // as in PdfImage.cpp . For all the other file I/O, use FileStreamDevice.
+    // std::fstream is avoided since MSVC can't open it non inheritable
     FILE* fopen(const std::string_view& view, const std::string_view& mode);
 
     /// Open a low-level file descriptor for the given utf-8 encoded path

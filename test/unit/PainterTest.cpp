@@ -837,6 +837,33 @@ TEST_CASE("TextObjectAddTextExceptionSafety_Usable")
     REQUIRE(out.find("Hello") != string::npos);
 }
 
+TEST_CASE("TestDrawTextInvalidUtf8")
+{
+    PdfMemDocument doc;
+    auto& page = doc.GetPages().CreatePage(PdfPageSize::A4);
+    auto& font = doc.GetFonts().GetStandard14Font(PdfStandard14FontType::Helvetica);
+
+    PdfPainter painter;
+    painter.SetCanvas(page);
+    painter.TextState.SetFont(font, 12);
+
+    // A truncated sequence and a lone continuation byte
+    constexpr string_view text = "Hello \xe4\xb8 \x80"sv;
+    ASSERT_THROW_WITH_ERROR_CODE(painter.DrawText(text, 100, 500), PdfErrorCode::InvalidInput);
+    ASSERT_THROW_WITH_ERROR_CODE(painter.DrawTextAligned(text, 100, 500, 200,
+        PdfHorizontalAlignment::Left), PdfErrorCode::InvalidInput);
+    ASSERT_THROW_WITH_ERROR_CODE(painter.DrawTextMultiLine(text, 100, 500, 200, 100),
+        PdfErrorCode::InvalidInput);
+    ASSERT_THROW_WITH_ERROR_CODE(font.GetStringLength(text, painter.TextState),
+        PdfErrorCode::InvalidInput);
+
+    painter.TextObject.Begin();
+    ASSERT_THROW_WITH_ERROR_CODE(painter.TextObject.AddText(text), PdfErrorCode::InvalidInput);
+    painter.TextObject.End();
+    painter.FinishDrawing();
+    REQUIRE(getContents(page) == "q\nBT\n/Ft0 12 Tf\nET\nQ\n"sv);
+}
+
 static void drawSample(PdfPainter& painter)
 {
     painter.DrawCircle(100, 500, 20, PdfPathDrawMode::Fill);
@@ -900,4 +927,193 @@ TEST_CASE("TestPainterResetWithOpenStates")
     painter.GraphicsState.SetLineWidth(3);
     REQUIRE(painter.GetStateStack().Current->GraphicsState.LineWidth == 3);
     painter.FinishDrawing();
+}
+
+TEST_CASE("TestMarkedContentTagIsEscaped")
+{
+    PdfMemDocument doc;
+    auto& page = doc.GetPages().CreatePage(PdfPageSize::A4);
+    PdfPainter painter;
+    painter.SetCanvas(page);
+    painter.DrawLine(0, 0, 10, 10);
+    painter.BeginMarkedContent("a%b (c)/d");
+    painter.EndMarkedContent();
+    // UTF-8 tags are preserved, also with characters not in PdfDocEncoding
+    painter.BeginMarkedContent("中");
+    painter.EndMarkedContent();
+    painter.BeginMarkedContent(PdfName("Café"));
+    painter.EndMarkedContent();
+    painter.FinishDrawing();
+
+    PdfContentStreamReader reader(page);
+    PdfContent content;
+    vector<PdfOperator> operators;
+    vector<PdfName> tags;
+    while (reader.TryReadNext(content))
+    {
+        REQUIRE(!content.HasWarnings());
+        operators.push_back(content.GetOperator());
+        if (content.GetOperator() == PdfOperator::BMC)
+            tags.push_back(content.GetStack()[0].GetName());
+    }
+    REQUIRE(tags == vector<PdfName>{ "a%b (c)/d", PdfName::FromRaw("中"sv), "Café" });
+    REQUIRE(operators == vector<PdfOperator>{ PdfOperator::q, PdfOperator::m, PdfOperator::l,
+        PdfOperator::S, PdfOperator::BMC, PdfOperator::EMC, PdfOperator::BMC, PdfOperator::EMC,
+        PdfOperator::BMC, PdfOperator::EMC, PdfOperator::Q });
+}
+
+TEST_CASE("TestArcStartsSubpath")
+{
+    // Without a current point the arc must begin with m, not l
+    PdfPainterPath path;
+    path.AddArc(10, 20, 10, 0, numbers::pi / 2, false);
+    REQUIRE(path.GetContent().substr(0, 8) == "20 20 m\n");
+    REQUIRE(path.GetFirstPoint() == Vector2(20, 20));
+
+    PdfMemDocument doc;
+    auto& page = doc.GetPages().CreatePage(PdfPageSize::A4);
+    PdfPainter painter;
+    painter.SetCanvas(page);
+    painter.DrawArc(10, 20, 10, 0, numbers::pi / 2, false);
+    REQUIRE(painter.GetContent().substr(0, 8) == "20 20 m\n");
+    painter.FinishDrawing();
+}
+
+TEST_CASE("TestClosedShapesFirstPoint")
+{
+    PdfPainterPath path;
+    path.AddCircle(100, 100, 50);
+    REQUIRE(path.GetFirstPoint() == Vector2(150, 100));
+
+    path.Reset();
+    path.AddEllipse(100, 100, 80, 40);
+    REQUIRE(path.GetFirstPoint() == Vector2(100, 120));
+
+    path.Reset();
+    path.AddRectangle(100, 100, 80, 40, 10, 10);
+    REQUIRE(path.GetFirstPoint() == Vector2(110, 100));
+
+    path.Reset();
+    path.AddRectangle(Rect(100, 100, 80, 40));
+    REQUIRE(path.GetFirstPoint() == Vector2(100, 100));
+}
+
+TEST_CASE("TestCloseMultipleSubpaths")
+{
+    PdfPainterPath path;
+    path.MoveTo(0, 0);
+    path.AddLineTo(50, 0);
+    path.MoveTo(100, 100);
+    path.AddLineTo(150, 100);
+
+    PdfPainterPath path2;
+    path2.MoveTo(10, 10);
+    path2.AddPath(path, false);
+
+    path.Close();
+    REQUIRE(path.GetCurrentPoint() == Vector2(100, 100));
+    REQUIRE(path.GetFirstPoint() == Vector2(0, 0));
+
+    path2.Close();
+    REQUIRE(path2.GetCurrentPoint() == Vector2(100, 100));
+    REQUIRE(path2.GetFirstPoint() == Vector2(10, 10));
+}
+
+TEST_CASE("TestArcDirection")
+{
+    PdfMemDocument doc;
+    auto& page = doc.GetPages().CreatePage(Rect(0, 0, 500, 200));
+    PdfPainter painter;
+    painter.SetCanvas(page);
+    painter.TextState.SetFont(doc.GetFonts().GetStandard14Font(PdfStandard14FontType::Helvetica), 10);
+    auto nextColumn = Matrix::CreateTranslation(Vector2(150, 0));
+
+    // Both arcs end at pi/2, going around in opposite directions
+    PdfPainterPath path;
+    path.AddArc(100, 100, 50, 0, numbers::pi / 2, false);
+    REQUIRE(path.GetContent() == R"(150 100 m
+150 127.614237 127.614237 150 100 150 c
+)");
+    painter.DrawPath(path);
+    painter.DrawText("0 to 90, counterclockwise", 45, 25);
+
+    path.Reset();
+    path.AddArc(100, 100, 50, 0, numbers::pi / 2, true);
+    REQUIRE(path.GetContent() == R"(150 100 m
+150 72.385763 127.614237 50 100 50 c
+72.385763 50 50 72.385763 50 100 c
+50 127.614237 72.385763 150 100 150 c
+)");
+    painter.GraphicsState.ConcatenateTransformationMatrix(nextColumn);
+    painter.DrawPath(path);
+    painter.DrawText("0 to 90, clockwise", 60, 25);
+
+    // A full circle
+    path.Reset();
+    path.AddArc(100, 100, 50, 0, 2 * numbers::pi, false);
+    REQUIRE(path.GetContent() == R"(150 100 m
+150 127.614237 127.614237 150 100 150 c
+72.385763 150 50 127.614237 50 100 c
+50 72.385763 72.385763 50 100 50 c
+127.614237 50 150 72.385763 150 100 c
+)");
+    painter.GraphicsState.ConcatenateTransformationMatrix(nextColumn);
+    painter.DrawPath(path);
+    painter.DrawText("0 to 360, counterclockwise", 40, 25);
+
+    painter.FinishDrawing();
+    doc.Save(TestUtils::GetTestOutputFilePath("TestArcDirection.pdf"));
+}
+
+TEST_CASE("TestArcNegligibleAngle")
+{
+    // The angles differ only by rounding
+    PdfPainterPath path;
+    path.AddArc(100, 100, 50, 0.1 + 0.2, 0.3, true);
+    REQUIRE(path.GetContent() == "147.766824 114.77601 m\n");
+}
+
+TEST_CASE("TestPainterPathArcZeroRadius")
+{
+    PdfPainterPath path;
+    path.MoveTo(10, 20);
+    path.AddArc(10, 20, 0, 0, 1, false);
+    REQUIRE(path.GetContent() == "10 20 m\n10 20 l\n10 20 10 20 10 20 c\n");
+}
+
+TEST_CASE("TestPainterPathArcToDegenerate")
+{
+    // Like HTML5 canvas arcTo(), draw a line to (x1, y1) when no arc is defined
+    PdfPainterPath path;
+    path.MoveTo(0, 0);
+    path.AddArcTo(0, 0, 10, 10, 5);
+    path.AddArcTo(10, 10, 10, 10, 5);
+    path.AddArcTo(20, 20, 30, 30, 5);
+    path.AddArcTo(40, 20, 50, 10, 0);
+    REQUIRE(path.GetContent() == "0 0 m\n0 0 l\n10 10 l\n20 20 l\n40 20 l\n");
+    REQUIRE(path.GetCurrentPoint() == Vector2(40, 20));
+}
+
+TEST_CASE("TestPainterPathArcToCollinearRounded")
+{
+    // The points are collinear, but not exactly because of rounding
+    PdfPainterPath path;
+    path.MoveTo(0, 0);
+    path.AddArcTo(10.1, 20.3, 30.3, 60.9, 5);
+    REQUIRE(path.GetContent() == "0 0 m\n10.1 20.3 l\n");
+}
+
+TEST_CASE("TestPainterPathArcToRadius")
+{
+    // Sharp corner: the arc has center (60, 120) and radius 20
+    PdfPainterPath path;
+    path.MoveTo(0, 100);
+    path.AddArcTo(100, 100, 70, 140, 20);
+    REQUIRE(path.GetContent() == "0 100 m\n60 100 l\n76.480906 100 85.888544 118.815275 76 132 c\n");
+
+    // Wide corner: the arc has center (90, 120) and radius 20
+    path.Reset();
+    path.MoveTo(0, 100);
+    path.AddArcTo(100, 100, 130, 140, 20);
+    REQUIRE(path.GetContent() == "0 100 m\n90 100 l\n96.295146 100 102.222912 102.963883 106 108 c\n");
 }

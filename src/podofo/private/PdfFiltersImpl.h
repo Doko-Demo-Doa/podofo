@@ -51,7 +51,7 @@ public:
 
 private:
     char m_DecodedByte;
-    bool m_Low;
+    bool m_ReadingLow;
     bool m_EndReached;
 };
 
@@ -97,6 +97,8 @@ class PdfFlateFilter final : public PdfFilter
 public:
     PdfFlateFilter();
 
+    ~PdfFlateFilter();
+
     inline bool CanEncode() const override { return true; }
 
     void BeginEncodeImpl() override;
@@ -117,12 +119,22 @@ public:
 
 private:
     void EncodeBlockInternal(const char* buffer, size_t len, int nMode);
+    void endStream();
+
+private:
+    enum class StreamState : uint8_t
+    {
+        None = 0,
+        Deflating,
+        Inflating,
+    };
 
 private:
     unsigned char m_buffer[BUFFER_SIZE];
 
     z_stream m_stream;
-    std::shared_ptr<PdfPredictorDecoder> m_Predictor;
+    StreamState m_streamState;
+    std::unique_ptr<PdfPredictorDecoder> m_Predictor;
 };
 
 /// The RLE filter.
@@ -146,6 +158,7 @@ public:
 private:
     int m_CodeLen;
     bool m_AwaitingControlByte;
+    bool m_endReached;
 };
 
 /// The LZW filter.
@@ -162,6 +175,8 @@ class PdfLZWFilter final : public PdfFilter
 
 public:
     PdfLZWFilter();
+
+    ~PdfLZWFilter();
 
     inline bool CanEncode() const override { return false; }
 
@@ -191,9 +206,13 @@ private:
     unsigned m_code_len;
     unsigned char m_character;
 
-    bool m_First;
+    // Bits of an incomplete code, previous code and end marker, carried to the next block
+    uint32_t m_codeBuff;
+    unsigned m_codeBuffSize;
+    uint32_t m_old;
+    bool m_endReached;
 
-    std::shared_ptr<PdfPredictorDecoder> m_Predictor;
+    std::unique_ptr<PdfPredictorDecoder> m_Predictor;
 };
 
 /// The crypt filter.

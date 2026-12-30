@@ -57,6 +57,8 @@ static CodePointSpan fetchCodePoints(const AglMapping& mapping);
 static bool tryGetCodePointsFromCharNameLigatures(string_view charName, size_t componentDelim, CodePointSpan& codepoints);
 static bool tryGetCodePointsFromUnicodeHexLigatures(string_view charName, CodePointSpan& codepoints);
 static bool tryFetchCodePoints(string_view charName, CodePointSpan& codepoints, const PdfName*& actualName);
+static bool tryParseUnicodeValue(string_view hex, uint32_t& value);
+static bool tryGetCodePointsFromCharNameNoSuffix(string_view charName, CodePointSpan& codepoints, const PdfName*& actualName);
 
 ENABLE_BITMASK_OPERATORS(AglMapType);
 
@@ -102,15 +104,18 @@ void PdfDifferenceMap::AddDifference(unsigned char code, const codepointview& co
     addDifference(code, codepoints, composed);
 }
 
-void PdfDifferenceMap::AddDifference(unsigned char code, const string_view& name)
+void PdfDifferenceMap::AddDifference(unsigned char code, const PdfName& name)
 {
+    // NOTE: Glyph names are just bytes, with no assumed encoding: keep
+    // the original name, as it selects the glyph in the font program
+
     // In type3 fonts, glyph names are explicit keys from the font's CharProcs
     // dictionary, therefore they have no meaning
     CodePointSpan codepoints;
     const PdfName* actualName;
     if (PdfDifferenceEncoding::TryGetCodePointsFromCharName(name, codepoints, actualName))
     {
-        addDifference(code, codepoints, actualName == nullptr ? PdfName(name) : *actualName);
+        addDifference(code, codepoints, actualName == nullptr ? name : *actualName);
     }
     else
     {
@@ -358,6 +363,14 @@ void PdfDifferenceEncoding::buildReverseMap()
     if (m_reverseMap != nullptr)
         return;
 
+    // The last pushed code wins: push glyph variants (eg. "a.sc") first, so
+    // they are used only if no other code maps to the same code points
+    for (auto& diff : m_differences)
+    {
+        if (diff.Name.GetString().find('.') != string_view::npos)
+            PoDoFo::PushMappingReverseMap(m_reverseMap, diff.CodePoints, PdfCharCode(diff.Code, 1));
+    }
+
     auto& limits = m_baseEncoding->GetLimits();
 
     // Iterate all the codes of the encoding
@@ -370,8 +383,9 @@ void PdfDifferenceEncoding::buildReverseMap()
     {
         if (m_differences.TryGetMappedName((unsigned char)code, name, codePoints))
         {
-            // If there's a difference, use that instead
-            PoDoFo::PushMappingReverseMap(m_reverseMap, codePoints, PdfCharCode((unsigned char)code, 1));
+            // If there's a difference, use that instead. Skip already inserted suffixed names
+            if (name->GetString().find('.') == string_view::npos)
+                PoDoFo::PushMappingReverseMap(m_reverseMap, codePoints, PdfCharCode((unsigned char)code, 1));
             continue;
         }
 
@@ -403,10 +417,20 @@ bool PdfDifferenceEncoding::TryGetCodePointsFromCharName(string_view charName, C
     if (pos != string_view::npos)
     {
         // "Drop all the characters from the glyph name starting with the first occurrence of a period (U+002E FULL STOP), if any."
-        charName = charName.substr(pos + 1);
+        // NOTE: The actual name must then be the original one, as it selects the glyph
+        if (!tryGetCodePointsFromCharNameNoSuffix(charName.substr(0, pos), codepoints, actualName))
+            return false;
+
+        actualName = nullptr;
+        return true;
     }
 
-    pos = charName.find('_');
+    return tryGetCodePointsFromCharNameNoSuffix(charName, codepoints, actualName);
+}
+
+bool tryGetCodePointsFromCharNameNoSuffix(string_view charName, CodePointSpan& codepoints, const PdfName*& actualName)
+{
+    size_t pos = charName.find('_');
     if (pos != string_view::npos)
     {
         // "Split the remaining string into a sequence of components, using underscore (U+005F LOW LINE) as the delimiter"
@@ -428,19 +452,24 @@ bool tryGetCodePointsFromCharNameLigatures(string_view charName, size_t componen
     while (true)
     {
         component = charName.substr(0, componentDelim);
-        if (!tryFetchCodePoints(component, temp, discard))
+        // "Otherwise, map the component to an empty string"
+        if (tryFetchCodePoints(component, temp, discard))
         {
-            // Unconditionally fail if the component is not found 
-            codepoints = CodePointSpan();
-            return false;
+            auto view = temp.view();
+            ret.insert(ret.end(), view.begin(), view.end());
         }
 
-        ret.push_back(*temp);
         if (componentDelim == string_view::npos)
             break;
 
         charName = charName.substr(componentDelim + 1);
         componentDelim = charName.find('_');
+    }
+
+    if (ret.size() == 0)
+    {
+        codepoints = CodePointSpan();
+        return false;
     }
 
     codepoints = CodePointSpan(ret);
@@ -457,7 +486,7 @@ bool tryFetchCodePoints(string_view charName, CodePointSpan& codepoints, const P
     }
 
     // "Otherwise, if the component is in AGL, then map it to the corresponding character in that list"
-    auto found = s_aglMap->find(charName);
+    auto found = s_aglMap->find(PdfName::FromRaw(charName));
     if (found != s_aglMap->end())
     {
         codepoints = fetchCodePoints(found->second);
@@ -479,14 +508,9 @@ bool tryFetchCodePoints(string_view charName, CodePointSpan& codepoints, const P
         // Multilingual Plane (BMP)"
 
         charName = charName.substr(3);
-        if (charName.length() % 4 == 0)
-            return tryGetCodePointsFromUnicodeHexLigatures(charName, codepoints);
-
-        uint32_t val;
-        if (!utls::TryParse(charName, val))
+        if (charName.length() % 4 != 0 || !tryGetCodePointsFromUnicodeHexLigatures(charName, codepoints))
             goto Fail;
 
-        codepoints = CodePointSpan(val);
         return true;
     }
     else if (charName.size() > 1 && charName[0] == 'u')
@@ -498,7 +522,8 @@ bool tryFetchCodePoints(string_view charName, CodePointSpan& codepoints, const P
         // scalar value and map the component to the string made of this scalar value"
         charName = charName.substr(1);
         uint32_t val;
-        if (!utls::TryParse(charName, val, 16))
+        if (charName.size() < 4 || charName.size() > 6
+                || !tryParseUnicodeValue(charName, val) || val > 0x10FFFFU)
             goto Fail;
 
         codepoints = CodePointSpan(val);
@@ -518,7 +543,7 @@ bool tryGetCodePointsFromUnicodeHexLigatures(string_view charName, CodePointSpan
     while (true)
     {
         current = charName.substr(0, 4);
-        if (!utls::TryParse(current, val, 16))
+        if (!tryParseUnicodeValue(current, val))
         {
             // Unconditionally fail if the component is not valid 
             codepoints = CodePointSpan();
@@ -534,6 +559,23 @@ bool tryGetCodePointsFromUnicodeHexLigatures(string_view charName, CodePointSpan
 
     codepoints = CodePointSpan(ret);
     return true;
+}
+
+// Parse uppercase hexadecimal digits, rejecting surrogates
+bool tryParseUnicodeValue(string_view hex, uint32_t& value)
+{
+    value = 0;
+    for (char ch : hex)
+    {
+        if (ch >= '0' && ch <= '9')
+            value = value * 16 + (uint32_t)(ch - '0');
+        else if (ch >= 'A' && ch <= 'F')
+            value = value * 16 + (uint32_t)(ch - 'A' + 10);
+        else
+            return false;
+    }
+
+    return value < 0xD800U || value > 0xDFFFU;
 }
 
 CodePointSpan fetchCodePoints(const AglMapping& mapping)

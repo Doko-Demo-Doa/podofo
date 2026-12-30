@@ -10,12 +10,12 @@ else()
     add_compile_options(-fPIC)
 endif()
 
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko/resource")
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko/include")
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko5/c/shared/resource")
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko5/c/shared/include")
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/chromium")
 
 add_source("pdfium" "${CMAKE_CURRENT_SOURCE_DIR}/chromium/pdfium" SOURCE_FILES HEADERS_FILES)
-add_source("afdko" "${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko" SOURCE_FILES HEADERS_FILES)
+add_source("afdko" "${CMAKE_CURRENT_SOURCE_DIR}/adobe/afdko5/c/shared" SOURCE_FILES HEADERS_FILES)
 
 if (NOT PODOFO_DEVENDOR_UTF8PROC)
     add_compile_definitions(UTF8PROC_STATIC)

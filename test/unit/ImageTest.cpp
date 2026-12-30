@@ -510,6 +510,22 @@ TEST_CASE("TestImageTiffTooWide")
         PdfErrorCode::UnsupportedImageFormat);
 }
 
+TEST_CASE("TestImageTiffTruncated")
+{
+    // An uncompressed 30000x30000 grayscale TIFF without its pixel data:
+    // the declared size alone must not drive the allocation
+    string_view tiff(
+        "\x49\x49\x2A\x00\x08\x00\x00\x00\x08\x00\x00\x01\x04\x00\x01\x00\x00\x00\x30\x75\x00\x00\x01\x01"
+        "\x04\x00\x01\x00\x00\x00\x30\x75\x00\x00\x02\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00\x03\x01"
+        "\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x06\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x11\x01"
+        "\x04\x00\x01\x00\x00\x00\x08\x00\x00\x00\x15\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x16\x01"
+        "\x04\x00\x01\x00\x00\x00\x30\x75\x00\x00\x00\x00\x00\x00", 110);
+
+    PdfMemDocument doc;
+    auto img = doc.CreateImage();
+    ASSERT_THROW_WITH_ERROR_CODE(img->LoadFromBuffer(tiff), PdfErrorCode::UnsupportedImageFormat);
+}
+
 TEST_CASE("TestImageSetDataTooWide")
 {
     // Setting the data directly is subject to the same 65535 limit
@@ -524,6 +540,104 @@ TEST_CASE("TestImageSetDataTooWide")
     info.BitsPerComponent = 8;
     info.ColorSpace = PdfColorSpaceType::DeviceGray;
     ASSERT_THROW_WITH_ERROR_CODE(img->SetDataRaw(bufferview(), info), PdfErrorCode::UnsupportedImageFormat);
+}
+
+TEST_CASE("TestImageSetDataReplace")
+{
+    // The color space and the orientation must not outlive the replaced data
+    PdfMemDocument doc;
+    auto& page = doc.GetPages().CreatePage(Rect(0, 0, 100, 100));
+    auto img = doc.CreateImage();
+    PdfImageInfo info;
+    info.Width = 1;
+    info.Height = 1;
+    info.BitsPerComponent = 8;
+    info.ColorSpace = PdfColorSpaceType::DeviceGray;
+    info.Orientation = PdfImageOrientation::RightTop;
+    img->SetDataRaw(bufferview("\x80", 1), info);
+
+    img->SetData(bufferview("\x00\x00\xFF\x00\x00\xFF\x00\x00", 8), 2, 1, PdfPixelFormat::BGR24);
+    CHECK(img->GetColorSpace().GetType() == PdfColorSpaceType::DeviceRGB);
+
+    // The appearance stream is sized on the oriented image
+    auto& annot = page.GetAnnotations().CreateAnnot<PdfAnnotationStamp>(Rect(0, 0, 20, 10));
+    annot.SetAppearanceStream(*img);
+    auto& bbox = annot.GetAppearanceStream()->GetDictionary().MustFindKey("BBox").GetArray();
+    CHECK(bbox[2].GetReal() == 2);
+
+    charbuff buffer;
+    img->DecodeTo(buffer, PdfPixelFormat::RGBA);
+    REQUIRE(buffer == string_view("\xFF\x00\x00\xFF\xFF\x00\x00\xFF", 8));
+}
+
+TEST_CASE("TestImageOrientation")
+{
+    // A 2x3 image, drawn at (10, 20) and scaled by 10
+    const pair<PdfImageOrientation, string_view> expected[] = {
+        { PdfImageOrientation::TopLeft, "20 0 0 30 10 20 cm" },
+        { PdfImageOrientation::TopRight, "-20 0 0 30 30 20 cm" },
+        { PdfImageOrientation::BottomRight, "-20 0 0 -30 30 50 cm" },
+        { PdfImageOrientation::BottomLeft, "20 0 0 -30 10 50 cm" },
+        { PdfImageOrientation::LeftTop, "0 -20 -30 0 40 40 cm" },
+        { PdfImageOrientation::RightTop, "0 -20 30 0 10 40 cm" },
+        { PdfImageOrientation::RightBottom, "0 20 30 0 10 20 cm" },
+        { PdfImageOrientation::LeftBottom, "0 20 -30 0 40 20 cm" },
+    };
+
+    PdfMemDocument doc;
+    PdfImageInfo info;
+    info.Width = 2;
+    info.Height = 3;
+    info.BitsPerComponent = 8;
+    info.ColorSpace = PdfColorSpaceType::DeviceGray;
+    auto img = doc.CreateImage();
+    charbuff contents;
+    for (auto& pair : expected)
+    {
+        info.Orientation = pair.first;
+        img->SetDataRaw(bufferview("\x00\x20\x40\x60\x80\xA0", 6), info);
+        auto& page = doc.GetPages().CreatePage(Rect(0, 0, 100, 100));
+        PdfPainter painter;
+        painter.SetCanvas(page);
+        painter.DrawImage(*img, 10, 20, 10, 10);
+        painter.FinishDrawing();
+        page.GetContents()->CopyTo(contents);
+        INFO(contents);
+        REQUIRE(contents.find(pair.second) != string::npos);
+    }
+
+    // The appearance stream paints the whole image, with the sides swapped. The
+    // orientation must also survive the garbage collection run by the save
+    info.Orientation = PdfImageOrientation::RightTop;
+    img->SetDataRaw(bufferview("\x00\x20\x40\x60\x80\xA0", 6), info);
+    charbuff saved;
+    BufferStreamDevice device(saved);
+    doc.Save(device);
+    auto& annot = doc.GetPages().GetPageAt(0).GetAnnotations().CreateAnnot<PdfAnnotationStamp>(Rect(0, 0, 30, 20));
+    annot.SetAppearanceStream(*img);
+    auto apObj = annot.GetAppearanceStream();
+    REQUIRE(Rect::FromArray(apObj->GetDictionary().MustFindKey("BBox").GetArray()) == Rect(0, 0, 3, 2));
+    apObj->MustGetStream().CopyTo(contents);
+    REQUIRE(contents.find("0 -2 3 0 0 2 cm") != string::npos);
+}
+
+TEST_CASE("TestImageSetDataInvalid")
+{
+    PdfMemDocument doc;
+    auto img = doc.CreateImage();
+    img->SetData(bufferview("\x80", 1), 1, 1, PdfPixelFormat::Grayscale, 1);
+
+    // The scan line can't hold 2 RGB pixels
+    ASSERT_THROW_WITH_ERROR_CODE(img->SetData(bufferview("\x00\x00\x00", 3), 2, 1, PdfPixelFormat::RGB24, 3),
+        PdfErrorCode::ValueOutOfRange);
+    ASSERT_THROW_WITH_ERROR_CODE(img->SetData(bufferview("\x00\x00\x00\x00\x00\x00\x00\x00", 8), 2, 1, PdfPixelFormat::RGBA),
+        PdfErrorCode::NotImplemented);
+
+    // The image must be unchanged
+    REQUIRE(img->GetWidth() == 1);
+    charbuff buffer;
+    img->DecodeTo(buffer, PdfPixelFormat::RGBA);
+    REQUIRE(buffer == string_view("\x80\x80\x80\xFF", 4));
 }
 
 TEST_CASE("TestImageTiffPaletteMultiSample")

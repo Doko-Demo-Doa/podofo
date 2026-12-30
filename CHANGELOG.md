@@ -20,6 +20,11 @@
 - `PdfInfo`: Removed the public constructors, use `PdfInfo::TryCreateFromObject()`
 - `PdfChoiceField`: Changed the index type of `GetItemDisplayText()` from `int` to `unsigned`
 - `PdfShadingDefinition`: Reduced the size of the bit size properties from `unsigned` to `unsigned char`
+- `PdfContentStreamOperators`: Take the name operands as `PdfName` instead of `std::string_view`. Names, including
+  the `PdfPainter::BeginMarkedContent()` tag, are now written escaped: don't escape them beforehand
+- `PdfPainter`: `DrawImage()` now applies the orientation read from TIFF images. This is a behavioral change,
+  load the image with `PdfImageLoadFlags::SkipTransform` to disable it
+- `PdfAnnotation`: Fixed `SetAppearanceStream()` with images, which were painted with the size of a single unit
 
 ## Version 1.1.3
 - This release is ABI incompatible with previous 1.1.x releases (SOVERSION bumped to 5).

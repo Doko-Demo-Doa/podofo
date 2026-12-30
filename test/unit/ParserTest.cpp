@@ -2308,6 +2308,41 @@ startxref
     ASSERT_THROW_WITH_ERROR_CODE(doc.LoadFromBuffer(zeroWidthPdf, PdfLoadOptions::SkipXRefRecovery), PdfErrorCode::InvalidXRefStream);
 }
 
+TEST_CASE("TestXRefEmptySubsection")
+{
+    static string_view emptySubsectionPdf =
+        "%PDF-1.7\n"
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+        "xref\n"
+        "0 3\n"
+        "0000000000 65535 f\r\n"
+        "0000000009 00000 n\r\n"
+        "0000000058 00000 n\r\n"
+        "998000 0\n"
+        "trailer\n<< /Size 3 /Root 1 0 R >>\n"
+        "startxref\n110\n%%EOF";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(emptySubsectionPdf, PdfLoadOptions::SkipXRefRecovery);
+    REQUIRE(doc.GetObjects().GetLastObjectNumber() == 2);
+}
+
+TEST_CASE("TestXRefStreamEmptySubsection")
+{
+    static string_view emptySubsectionPdf =
+        "%PDF-1.5\n"
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+        "3 0 obj\n<< /Type /XRef /Size 4 /W [1 1 0] /Index [0 4 998000 0] /Root 1 0 R /Length 8 >>\n"
+        "stream\n\x00\x00\x01\x09\x01\x3a\x01\x6e\nendstream\nendobj\n"
+        "startxref\n110\n%%EOF"sv;
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(emptySubsectionPdf, PdfLoadOptions::SkipXRefRecovery);
+    REQUIRE(doc.GetObjects().GetLastObjectNumber() == 3);
+}
+
 void PdfParserTest::TestInvalidXRefEntries()
 {
     auto currentLogSeverity = PdfCommon::GetMaxLoggingSeverity();
@@ -3139,6 +3174,187 @@ TEST_CASE("TestModifiedCompressedObjectPreservesObjectStream")
     ASSERT_EQUAL(doc.GetPages().GetCount(), 1u);
 }
 
+TEST_CASE("TestLoadMissingHeader")
+{
+    // The document could be recovered, but there's no "%PDF-" header
+    constexpr string_view noHeaderPdf = R"(Not a PDF
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>
+endobj
+trailer
+<</Root 1 0 R/Size 4>>
+%%EOF
+)";
+    PdfMemDocument doc;
+    ASSERT_THROW_WITH_ERROR_CODE(doc.LoadFromBuffer(noHeaderPdf), PdfErrorCode::InvalidPDF);
+}
+
+TEST_CASE("TestRebuildXRefJunkBeforeHeader")
+{
+    // The unclosed string before the header must not be read when recovering the objects
+    constexpr string_view junkPdf = R"(Some long junk (before the header
+%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>
+endobj
+trailer
+<</Root 1 0 R/Size 4>>
+startxref
+999999
+%%EOF
+)";
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(junkPdf);
+    REQUIRE(doc.GetPages().GetCount() == 1);
+}
+
+TEST_CASE("TestStreamWithoutLengthAtEOF")
+{
+    // The "endstream" keyword is ended by EOF, with no delimiter following it
+    constexpr string_view pdf = R"(%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 4 0 R>>>>/Contents[5 0 R 6 0 R]>>
+endobj
+4 0 obj
+<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>
+endobj
+5 0 obj
+<</Length 212>>
+stream
+BT /F1 14 Tf 90 740 Td 20 TL
+(A blue rectangle must be visible below.) '
+(It's drawn by a stream with no /Length, where "endstream" is ended by EOF:) '
+(if the last byte is lost, the rectangle is not filled) '
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000054 00000 n 
+0000000105 00000 n 
+0000000224 00000 n 
+0000000312 00000 n 
+0000000772 00000 n 
+trailer<</Root 1 0 R/Size 7>>
+startxref
+573
+%%EOF
+6 0 obj
+<<>>
+stream
+0 0 1 rg
+90 450 300 150 re fendstream)";
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    REQUIRE(doc.GetObjects().MustGetObject(PdfReference(6, 0)).MustGetStream().GetCopy() == "0 0 1 rg\n90 450 300 150 re f");
+
+    constexpr string_view emptyStreamPdf = R"(%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R>>
+endobj
+xref
+0 5
+0000000000 65535 f 
+0000000009 00000 n 
+0000000054 00000 n 
+0000000105 00000 n 
+0000000344 00000 n 
+trailer<</Root 1 0 R/Size 5>>
+startxref
+185
+%%EOF
+4 0 obj
+<<>>
+stream
+endstream)";
+    doc.LoadFromBuffer(emptyStreamPdf);
+    REQUIRE(doc.GetObjects().MustGetObject(PdfReference(4, 0)).MustGetStream().GetCopy().empty());
+}
+
+TEST_CASE("TestStreamWithoutLengthEndingWithE")
+{
+    // The last byte of the stream is the same the "endstream" keyword begins with
+    constexpr string_view pdf = R"(%PDF-1.7
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 4 0 R>>>>/Contents[5 0 R 6 0 R 7 0 R]>>
+endobj
+4 0 obj
+<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>
+endobj
+5 0 obj
+<</Length 231>>
+stream
+BT /F1 14 Tf 90 740 Td 20 TL
+(A blue rectangle must be visible below.) '
+(It's drawn by a stream with no /Length, whose last byte is an "e" with no) '
+(newline before "endstream": if it's not found, the rectangle is not drawn) '
+ET
+endstream
+endobj
+6 0 obj
+<<>>
+stream
+0 0 1 rg
+90 450 300 150 reendstream
+endobj
+7 0 obj
+<</Length 1>>
+stream
+f
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000054 00000 n 
+0000000105 00000 n 
+0000000230 00000 n 
+0000000318 00000 n 
+0000000598 00000 n 
+0000000661 00000 n 
+trailer<</Root 1 0 R/Size 8>>
+startxref
+709
+%%EOF
+)";
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    REQUIRE(doc.GetObjects().MustGetObject(PdfReference(6, 0)).MustGetStream().GetCopy() == "0 0 1 rg\n90 450 300 150 re");
+}
+
 TEST_CASE("TestElementAccessorsAfterUnload")
 {
     // The wrapper accessors reload an unloaded object instead of using the freed container
@@ -3150,6 +3366,31 @@ TEST_CASE("TestElementAccessorsAfterUnload")
     REQUIRE(!page.GetObject().IsDelayedLoadDone());
     REQUIRE(page.GetMediaBox() == mediaBox);
     REQUIRE(page.GetDictionary().HasKey("Type"));
+}
+
+TEST_CASE("TestCatalogVersionNotLowering")
+{
+    // ISO 32000-2:2020 7.7.2: The catalog /Version applies only if later than the header
+    string_view pdf = R"(%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Version /1.4 >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [] /Count 0 >>
+endobj
+3 0 obj
+<< /Type /XRef /Size 4 /W [1 2 2] /Root 1 0 R /Filter /ASCIIHexDecode /Length 40 >>
+stream
+000000FFFF0100090000010048000001007C0000
+endstream
+endobj
+startxref
+124
+%%EOF)";
+
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(pdf);
+    REQUIRE(doc.GetMetadata().GetPdfVersion() == PdfVersion::V1_7);
 }
 
 string generateXRefEntries(size_t count)

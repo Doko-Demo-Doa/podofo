@@ -58,7 +58,8 @@ static void invalidateImageInfo(PdfImageInfo& info);
 static void checkImageDimensions(unsigned width, unsigned height);
 
 PdfImage::PdfImage(PdfDocument& doc)
-    : PdfXObject(doc, PdfXObjectType::Image), m_ColorSpace(PdfColorSpaceFilterFactory::GetUnkownInstancePtr()), m_Width(0), m_Height(0), m_BitsPerComponent(0)
+    : PdfXObject(doc, PdfXObjectType::Image), m_ColorSpace(PdfColorSpaceFilterFactory::GetUnkownInstancePtr()), m_Width(0), m_Height(0), m_BitsPerComponent(0),
+    m_Orientation(PdfImageOrientation::TopLeft)
 {
 }
 
@@ -318,13 +319,9 @@ bool PdfImage::TryFetchRawImageInfo(PdfImageInfo& info)
     }
 }
 
-PdfXObjectForm* PdfImage::getForm() const
-{
-    return m_Transformation.get();
-}
-
 PdfImage::PdfImage(PdfObject& obj)
-    : PdfXObject(obj, PdfXObjectType::Image), m_ColorSpace(PdfColorSpaceFilterFactory::GetUnkownInstancePtr())
+    : PdfXObject(obj, PdfXObjectType::Image), m_ColorSpace(PdfColorSpaceFilterFactory::GetUnkownInstancePtr()),
+    m_Orientation(PdfImageOrientation::TopLeft)
 {
     auto& dict = this->GetDictionary();
     m_Width = static_cast<unsigned short>(dict.FindKeyAsSafe<int64_t>("Width"));
@@ -364,9 +361,6 @@ void PdfImage::SetData(const bufferview& buffer, unsigned width, unsigned height
 void PdfImage::SetData(InputStream& stream, unsigned width, unsigned height, PdfPixelFormat format, int scanLineSize)
 {
     checkImageDimensions(width, height);
-    m_Width = width;
-    m_Height = height;
-    m_BitsPerComponent = 8;
 
     PdfColorSpaceType colorSpace;
     unsigned defaultScanLineSize;
@@ -399,6 +393,9 @@ void PdfImage::SetData(InputStream& stream, unsigned width, unsigned height, Pdf
             PODOFO_RAISE_ERROR(PdfErrorCode::InvalidEnumValue);
     }
 
+    if (scanLineSize >= 0 && (unsigned)scanLineSize < pdfScanLineSize)
+        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::ValueOutOfRange, "The scan line size is too small for the image width");
+
     auto output = GetObject().GetOrCreateStream().GetOutputStream();
     charbuff lineBuffer(scanLineSize < 0 ? defaultScanLineSize : (unsigned)scanLineSize);
     if (needFetch)
@@ -420,6 +417,12 @@ void PdfImage::SetData(InputStream& stream, unsigned width, unsigned height, Pdf
             output.Write(lineBuffer.data(), pdfScanLineSize);
         }
     }
+
+    m_ColorSpace = PdfColorSpaceFilterFactory::GetTrivialFilterPtr(colorSpace);
+    m_Width = width;
+    m_Height = height;
+    m_BitsPerComponent = 8;
+    m_Orientation = PdfImageOrientation::TopLeft;
 
     auto& dict = GetDictionary();
     dict.AddKey("Width"_n, static_cast<int64_t>(width));
@@ -447,12 +450,20 @@ void PdfImage::setDataRaw(InputStream& stream, const PdfImageInfo& info, PdfImag
         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InvalidHandle, "Missing color space");
 
     checkImageDimensions(info.Width, info.Height);
+
+    auto orientation = PdfImageOrientation::TopLeft;
+    if ((flags & PdfImageLoadFlags::SkipTransform) == PdfImageLoadFlags::None)
+    {
+        orientation = info.Orientation;
+        if (orientation < PdfImageOrientation::TopLeft || orientation > PdfImageOrientation::LeftBottom)
+            PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InvalidEnumValue, "Invalid orientation");
+    }
+
     m_ColorSpace = info.ColorSpace.GetFilterPtr();
     m_Width = info.Width;
     m_Height = info.Height;
     m_BitsPerComponent = info.BitsPerComponent;
-    if ((flags & PdfImageLoadFlags::SkipTransform) == PdfImageLoadFlags::None)
-        m_Transformation = getTransformation(info.Orientation);
+    m_Orientation = orientation;
 
     auto& dict = GetDictionary();
     dict.AddKey("Width"_n, static_cast<int64_t>(info.Width));
@@ -918,17 +929,16 @@ void PdfImage::loadFromTiffHandle(void* handle, const PdfImageLoadParams& params
         }
     }
 
+    // NOTE: The buffer grows with the rows actually read, as compression
+    // and shared strips leave the declared size unbounded by the input size
     size_t scanlineSize = TIFFScanlineSize(hInTiffHandle);
-    size_t bufferSize = scanlineSize * height;
-    buffer.resize(bufferSize);
+    buffer.clear();
     for (row = 0; row < height; row++)
     {
-        if (TIFFReadScanline(hInTiffHandle,
-            &buffer[row * scanlineSize],
-            row) == (-1))
-        {
+        size_t offset = buffer.size();
+        buffer.resize(offset + scanlineSize);
+        if (TIFFReadScanline(hInTiffHandle, &buffer[offset], row) == (-1))
             PODOFO_RAISE_ERROR(PdfErrorCode::UnsupportedImageFormat);
-        }
     }
 }
 
@@ -1147,7 +1157,7 @@ static void pngReadFromMemory(png_structp png, png_bytep data, png_size_t length
 
 void PdfImage::loadFromPngData(const unsigned char* data, size_t len, charbuff& buffer, PdfImageInfo& info)
 {
-    if (len < 8 || png_sig_cmp((png_bytep)data, 0, 8))
+    if (len < 8 || png_sig_cmp(data, 0, 8))
         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::UnsupportedImageFormat, "The buffer could not be recognized as a PNG file");
 
     PngMemoryBuffer memBuffer = { data, len, 8 };
@@ -1357,46 +1367,33 @@ void createPngContext(png_structp& png, png_infop& pnginfo)
 
 #endif // PODOFO_HAVE_PNG_LIB
 
-unique_ptr<PdfXObjectForm> PdfImage::getTransformation(PdfImageOrientation orientation)
+Matrix PdfImage::getDrawMatrix() const
 {
-    Matrix transformation;
-    switch (orientation)
+    // NOTE: The orientation names the visual corner of the first pixel. In the
+    // last four the rows are vertical, so the width and the height are swapped
+    double w = m_Width;
+    double h = m_Height;
+    switch (m_Orientation)
     {
-        case PdfImageOrientation::TopRight:
-            transformation = Matrix(-1, 0, 0, 1, m_Width, 0);
-            break;
-        case PdfImageOrientation::BottomRight:
-            transformation = Matrix(-1, 0, 0, -1, m_Width, m_Height);
-            break;
-        case PdfImageOrientation::BottomLeft:
-            transformation = Matrix(1, 0, 0, -1, 0, m_Height);
-            break;
-        case PdfImageOrientation::LeftTop:
-            transformation = Matrix(0, 1, -1, 0, m_Height, 0);
-            break;
-        case PdfImageOrientation::RightTop:
-            transformation = Matrix(0, 1, 1, 0, 0, 0);
-            break;
-        case PdfImageOrientation::RightBottom:
-            transformation = Matrix(0, -1, 1, 0, 0, m_Width);
-            break;
-        case PdfImageOrientation::LeftBottom:
-            transformation = Matrix(0, -1, -1, 0, m_Height, m_Width);
-            break;
         case PdfImageOrientation::TopLeft:
-            // This would be the identity matrix, so it requires no transformation
-            return nullptr;
+            return Matrix(w, 0, 0, h, 0, 0);
+        case PdfImageOrientation::TopRight:
+            return Matrix(-w, 0, 0, h, w, 0);
+        case PdfImageOrientation::BottomRight:
+            return Matrix(-w, 0, 0, -h, w, h);
+        case PdfImageOrientation::BottomLeft:
+            return Matrix(w, 0, 0, -h, 0, h);
+        case PdfImageOrientation::LeftTop:
+            return Matrix(0, -w, -h, 0, h, w);
+        case PdfImageOrientation::RightTop:
+            return Matrix(0, -w, h, 0, 0, w);
+        case PdfImageOrientation::RightBottom:
+            return Matrix(0, w, h, 0, 0, 0);
+        case PdfImageOrientation::LeftBottom:
+            return Matrix(0, w, -h, 0, h, 0);
         default:
             PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InvalidEnumValue, "Invalid orientation");
     }
-
-    auto actualXobj = GetDocument().CreateXObjectForm(GetRect());
-    static_cast<PdfResourceOperations&>(actualXobj->GetOrCreateResources()).AddResource(PdfResourceType::XObject, "XOb1"_n, GetObject());
-    PdfStringStream sstream;
-    PoDoFo::WriteOperator_Do(sstream, "XOb1");
-    actualXobj->GetObject().GetOrCreateStream().SetData(sstream.GetString());
-
-    return actualXobj;
 }
 
 void PdfImage::SetChromaKeyMask(int64_t r, int64_t g, int64_t b, int64_t threshold)

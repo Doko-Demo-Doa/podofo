@@ -17,10 +17,6 @@ using namespace std;
 using namespace PoDoFo;
 using namespace chromium::base;
 
-PdfXRefStreamParserObject::PdfXRefStreamParserObject(PdfDocument& doc, InputStreamDevice& device,
-        PdfXRefEntries& entries, size_t magicOffset)
-    : PdfXRefStreamParserObject(&doc, device, entries, magicOffset) { }
-
 PdfXRefStreamParserObject::PdfXRefStreamParserObject(InputStreamDevice& device,
         PdfXRefEntries& entries, size_t magicOffset)
     : PdfXRefStreamParserObject(nullptr, device, entries, magicOffset) { }
@@ -144,6 +140,10 @@ void PdfXRefStreamParserObject::parseStream(const int64_t wArray[W_ARRAY_SIZE], 
         unsigned newSize;
         if (!(first + count).AssignIfValid(&newSize))
             PODOFO_RAISE_ERROR_INFO(PdfErrorCode::ValueOutOfRange, "PdfXRefStreamParserObject: Object count has reached maximum allowed size");
+
+        // An empty subsection must not enlarge the table up to its first object number
+        if (objectCount == 0)
+            continue;
 
         m_entries->Enlarge(newSize);
         for (unsigned index = 0; index < (unsigned)objectCount; index++)

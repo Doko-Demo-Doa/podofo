@@ -68,9 +68,11 @@ void PdfParser::Parse(InputStreamDevice& device)
     if (m_PdfVersion != PdfVersion::Unknown)
         clear();
 
+    // Without a valid header it's not a PDF, don't attempt any recovery
+    ReadHeader(device);
+
     try
     {
-        ReadHeader(device);
         ReadDocumentStructure(device);
         ReadObjectEntries(device);
 
@@ -240,7 +242,7 @@ bool PdfParser::tryRebuildCrossReference(InputStreamDevice& device)
 
     try
     {
-        device.Seek(m_MagicOffset + PDF_MAGIC_LENGHT);
+        device.Seek(magicOffset + PDF_MAGIC_LENGHT);
         string_view token;
         PdfTokenType tokenType;
         vector<pair<uint32_t, size_t>> numbers;
@@ -265,7 +267,7 @@ bool PdfParser::tryRebuildCrossReference(InputStreamDevice& device)
 
                     if (token == "trailer")
                     {
-                        parserObject.reset(new PdfParserObject(m_Objects->GetDocument(), device, -1));
+                        parserObject.reset(new PdfParserObject(m_Objects->m_Document, device, -1));
                         parserObject->ParseData();
                         m_Trailer = std::move(parserObject);
                     }
@@ -302,7 +304,7 @@ bool PdfParser::tryRebuildCrossReference(InputStreamDevice& device)
                             break;
                         }
 
-                        parserObject.reset(new PdfParserObject(m_Objects->GetDocument(),
+                        parserObject.reset(new PdfParserObject(m_Objects->m_Document,
                             PdfReference(objNum, static_cast<uint16_t>(genNum)), device, objPos));
                         parserObject->ParseData();
                         bool pushObject = true;
@@ -418,7 +420,7 @@ void PdfParser::readNextTrailer(InputStreamDevice& device, nullable<size_t>& pre
         PODOFO_RAISE_ERROR(PdfErrorCode::InvalidTrailer);
 
     // Ignore the encryption in the trailer as the trailer may not be encrypted
-    unique_ptr<PdfParserObject> trailer(new PdfParserObject(m_Objects->GetDocument(), device, -1));
+    unique_ptr<PdfParserObject> trailer(new PdfParserObject(m_Objects->m_Document, device, -1));
 
     // Keep a raw pointer before potentially moving ownership to m_Trailer
     auto* trailerPtr = trailer.get();
@@ -623,6 +625,10 @@ void PdfParser::ReadXRefSubsection(InputStreamDevice& device, int64_t& firstObje
     if (!(first + count).AssignIfValid(&newSize))
         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::ValueOutOfRange, "ReadXRefSubsection: Object count has reached maximum allowed size");
 
+    // An empty subsection must not enlarge the table up to its first object number
+    if (objectCount == 0)
+        return;
+
     m_entries.Enlarge(newSize);
 
     // consume all whitespaces
@@ -716,7 +722,7 @@ void PdfParser::ReadXRefStreamContents(InputStreamDevice& device, size_t offset,
     prevOffset = nullptr;
 
     device.Seek(offset);
-    auto xrefObjTrailer = new PdfXRefStreamParserObject(m_Objects->GetDocument(), device, m_entries, m_MagicOffset);
+    auto xrefObjTrailer = new PdfXRefStreamParserObject(m_Objects->m_Document, device, m_entries, m_MagicOffset);
     try
     {
         xrefObjTrailer->ParseFull();
@@ -922,7 +928,7 @@ void PdfParser::ReadObjectsInternal(InputStreamDevice& device)
                     if (entry.Offset > 0)
                     {
                         PdfReference reference(i, (uint16_t)entry.Generation);
-                        obj.reset(new PdfParserObject(m_Objects->GetDocument(), reference, device, (ssize_t)entry.Offset));
+                        obj.reset(new PdfParserObject(m_Objects->m_Document, reference, device, (ssize_t)entry.Offset));
                         try
                         {
                             if (m_Encrypt != nullptr && i != m_encryptRef.ObjectNumber())
@@ -934,7 +940,7 @@ void PdfParser::ReadObjectsInternal(InputStreamDevice& device)
                                     if (typeObj != nullptr && typeObj->TryGetName(name) && *name == "XRef")
                                     {
                                         // NOTE: XRef is never encrypted
-                                        obj.reset(new PdfParserObject(m_Objects->GetDocument(), reference, device, (ssize_t)entry.Offset));
+                                        obj.reset(new PdfParserObject(m_Objects->m_Document, reference, device, (ssize_t)entry.Offset));
                                     }
                                 }
                             }
@@ -1182,7 +1188,10 @@ void PdfParser::updateDocumentVersion()
             if (versionObj.IsName())
             {
                 auto version = PoDoFo::GetPdfVersion(versionObj.GetName().GetString());
-                if (version != PdfVersion::Unknown)
+                // ISO 32000-2:2020 7.7.2: "The version of the PDF specification to which
+                // the document conforms (for example, 1.4) if later than the version
+                // specified in the file's header"
+                if (version != PdfVersion::Unknown && version > m_PdfVersion)
                 {
                     PoDoFo::LogMessage(PdfLogSeverity::Information,
                         "Updating version from {} to {}",

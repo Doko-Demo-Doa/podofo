@@ -27,15 +27,15 @@ using namespace std;
 static size_t determineStreamSize(InputStreamDevice& device, size_t streamOffset);
 static bool readObjectStreamEnd(int ch, unsigned& cursoridx, EndStreamToken& endStreamWord);
 
-PdfParserObject::PdfParserObject(PdfDocument& doc, const PdfReference& indirectReference, InputStreamDevice& device, ssize_t offset)
-    : PdfParserObject(&doc, indirectReference, device, offset, false)
+PdfParserObject::PdfParserObject(PdfDocument* doc, const PdfReference& indirectReference, InputStreamDevice& device, ssize_t offset)
+    : PdfParserObject(doc, indirectReference, device, offset, false)
 {
     if (!indirectReference.IsIndirect())
         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InvalidHandle, "Indirect reference must be valid");
 }
 
-PdfParserObject::PdfParserObject(PdfDocument& doc, InputStreamDevice& device, ssize_t offset)
-    : PdfParserObject(&doc, PdfReference(), device, offset, true)
+PdfParserObject::PdfParserObject(PdfDocument* doc, InputStreamDevice& device, ssize_t offset)
+    : PdfParserObject(doc, PdfReference(), device, offset, true)
 {
 }
 
@@ -390,6 +390,7 @@ size_t determineStreamSize(InputStreamDevice& device, size_t streamOffset)
 {
     char ch;
     unsigned i = 0;
+    unsigned delimiterSize = 1;
     EndStreamToken endStreamToken;
     while (true)
     {
@@ -400,6 +401,8 @@ size_t determineStreamSize(InputStreamDevice& device, size_t streamOffset)
         }
         else
         {
+            // There's no delimiter after the token
+            delimiterSize = 0;
             if (readObjectStreamEnd(-1, i, endStreamToken))
                 goto AdjustSize;
 
@@ -413,9 +416,9 @@ AdjustSize:
     switch (endStreamToken)
     {
         case EndStreamToken::Endstream:
-            return device.GetPosition() - streamOffset - 10;
+            return device.GetPosition() - streamOffset - char_traits<char>::length("endstream") - delimiterSize;
         case EndStreamToken::Endobj:
-            return device.GetPosition() - streamOffset - 7;
+            return device.GetPosition() - streamOffset - char_traits<char>::length("endobj") - delimiterSize;
         default:
             PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InternalLogic, "Unexpected flow");
     }
@@ -544,8 +547,9 @@ bool readObjectStreamEnd(int ch, unsigned& cursoridx, EndStreamToken& endStreamT
             goto Unexpected;
     }
 
-    // Reset cursors
-    cursoridx = 0;
+    // Reset cursors. The current character may already
+    // begin the token, eg. in "eendstream"
+    cursoridx = ch == 'e' ? 1 : 0;
     endStreamToken = EndStreamToken::Undetermined;
     return false;
 

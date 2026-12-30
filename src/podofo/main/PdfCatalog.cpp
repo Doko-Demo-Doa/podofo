@@ -159,8 +159,17 @@ void PdfCatalog::SetPageMode(nullable<PdfPageMode> mode)
 
 void PdfCatalog::SetUseFullScreen()
 {
-    // if current mode is anything but "don't care", we need to move that to non-full-screen
-    setViewerPreference("NonFullScreenPageMode"_n, PdfObject(GetDictionary().MustFindKey("PageMode")));
+    auto pageModeObj = GetDictionary().FindKey("PageMode");
+    const PdfName* pageMode;
+    if (pageModeObj != nullptr && pageModeObj->TryGetName(pageMode)
+        && *pageMode != "FullScreen" && *pageMode != "UseAttachments")
+    {
+        // Preserve the current mode it as the mode to use when
+        // exiting full screen. NOTE: Neither /FullScreen or
+        // /UseAttachments are valid for /NonFullScreenPageMode,
+        // see ISO 32000-2:2020 12.2
+        setViewerPreference("NonFullScreenPageMode"_n, *pageMode);
+    }
 
     SetPageMode(PdfPageMode::FullScreen);
 }

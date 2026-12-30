@@ -80,34 +80,32 @@ bool PdfCharCodeMap::IsTrivialIdentity() const
         if (m_Ranges.size() != 0)
             return false;
 
-        // Determine the range of the current mappings
+        // Codes are unique only if they all have the same size
+        if (m_Limits.MinCodeSize != m_Limits.MaxCodeSize)
+            return false;
+
+        // Being the codes unique, there are no discontinuities if
+        // the range size equals the container size
         unsigned rangeSize = m_Limits.LastChar.Code - m_Limits.FirstChar.Code + 1;
         if (m_Mappings.size() != rangeSize)
             return false;
 
         // Ensure the mappings are an identity
-        auto it = m_Mappings.begin();
-        auto end = m_Mappings.end();
-        unsigned prev = it->first.Code - 1;
-        do
+        for (auto& pair : m_Mappings)
         {
-            if (it->second.GetSize() > 1
-                || it->first.Code != *it->second
-                || it->first.Code > (prev + 1))
-            {
+            if (pair.second.GetSize() != 1 || pair.first.Code != *pair.second)
                 return false;
-            }
+        }
 
-            prev = it->first.Code;
-            it++;
-        } while (it != end);
-
-        // If there are no discontinuities then it's an identity
         return true;
     }
 
     if (m_Ranges.size() != 0)
     {
+        // Codes are unique only if they all have the same size
+        if (m_Limits.MinCodeSize != m_Limits.MaxCodeSize)
+            return false;
+
         unsigned rangeUpper = numeric_limits<unsigned>::max();
         auto it = m_Ranges.begin();
         do
@@ -194,7 +192,7 @@ void PdfCharCodeMap::move(PdfCharCodeMap& map) noexcept
 
 void PdfCharCodeMap::PushMapping(const PdfCharCode& codeUnit, const codepointview& codePoints)
 {
-    if (codePoints.size() == 0)
+    if (codeUnit.CodeSpaceSize == 0 || codePoints.size() == 0)
         return;
 
     pushMapping(codeUnit, codePoints);
@@ -202,6 +200,9 @@ void PdfCharCodeMap::PushMapping(const PdfCharCode& codeUnit, const codepointvie
 
 void PdfCharCodeMap::PushMapping(const PdfCharCode& codeUnit, codepoint codePoint)
 {
+    if (codeUnit.CodeSpaceSize == 0)
+        return;
+
     codepointview codePoints = { &codePoint, 1 };
     pushMapping(codeUnit, codePoints);
 }
@@ -216,7 +217,7 @@ void PdfCharCodeMap::PushRange(const PdfCharCode& srcCodeLo, unsigned rangeSize,
     // NOTE: Cap the range so its last code is not 0xFFFFFFFF,
     // so computing the range end never overflows 32 bits
     rangeSize = std::min(rangeSize, numeric_limits<unsigned>::max() - srcCodeLo.Code);
-    if (rangeSize == 0 || dstCodeLo.size() == 0)
+    if (srcCodeLo.CodeSpaceSize == 0 || rangeSize == 0 || dstCodeLo.size() == 0)
         return;
 
     if (rangeSize == 1)
@@ -235,7 +236,8 @@ void PdfCharCodeMap::PushRange(const PdfCharCode& srcCodeLo, unsigned rangeSize,
         if (inserted.first != m_Ranges.begin())
         {
             auto it = std::prev(inserted.first);
-            if (it->SrcCodeLo.Code + it->Size > srcCodeLo.Code)
+            if (it->SrcCodeLo.CodeSpaceSize == srcCodeLo.CodeSpaceSize
+                && it->SrcCodeLo.Code + it->Size > srcCodeLo.Code)
             {
                 // Previous range overlaps new one
                 invalidRanges = true;
@@ -283,8 +285,6 @@ void PdfCharCodeMap::PushRange(const PdfCharCode& srcCodeLo, unsigned rangeSize,
 
     updateLimits(srcCodeLo);
     auto srcCodeHi = PdfCharCode(srcCodeLo.Code + rangeSize - 1, srcCodeLo.CodeSpaceSize);
-    if (srcCodeHi.Code < m_Limits.LastChar.Code)
-        m_Limits.LastChar = srcCodeHi;
     if (srcCodeHi.Code > m_Limits.LastChar.Code)
         m_Limits.LastChar = srcCodeHi;
 
@@ -308,7 +308,8 @@ bool PdfCharCodeMap::TryGetCodePoints(const PdfCharCode& codeUnit, CodePointSpan
     if (foundRange != m_Ranges.begin())
     {
         foundRange--;
-        if (codeUnit.Code < foundRange->SrcCodeLo.Code + foundRange->Size)
+        if (foundRange->SrcCodeLo.CodeSpaceSize == codeUnit.CodeSpaceSize
+            && codeUnit.Code < foundRange->SrcCodeLo.Code + foundRange->Size)
         {
             fetchCodePoints(codePoints, codeUnit, *foundRange);
             return true;
@@ -336,9 +337,6 @@ bool PdfCharCodeMap::TryGetCharCode(codepoint codePoint, PdfCharCode& code) cons
 
 void PdfCharCodeMap::pushMapping(const PdfCharCode& codeUnit, const codepointview& codePoints)
 {
-    if (codeUnit.CodeSpaceSize == 0)
-        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::InvalidHandle, "Code unit must be valid");
-
     m_Mappings[codeUnit] = CodePointSpan(codePoints);
 
     // Update limits
@@ -348,14 +346,23 @@ void PdfCharCodeMap::pushMapping(const PdfCharCode& codeUnit, const codepointvie
 
 void PdfCharCodeMap::updateLimits(const PdfCharCode& codeUnit)
 {
-    if (codeUnit.CodeSpaceSize < m_Limits.MinCodeSize)
-        m_Limits.MinCodeSize = codeUnit.CodeSpaceSize;
-    if (codeUnit.CodeSpaceSize > m_Limits.MaxCodeSize)
-        m_Limits.MaxCodeSize = codeUnit.CodeSpaceSize;
-    if (codeUnit.Code < m_Limits.FirstChar.Code)
-        m_Limits.FirstChar = codeUnit;
-    if (codeUnit.Code > m_Limits.LastChar.Code)
-        m_Limits.LastChar = codeUnit;
+    if (m_Limits.MaxCodeSize == 0)
+    {
+        // NOTE: The default limits hold placeholder codes,
+        // which the first code must replace even when it's 0
+        m_Limits = PdfEncodingLimits(codeUnit.CodeSpaceSize, codeUnit.CodeSpaceSize, codeUnit, codeUnit);
+    }
+    else
+    {
+        if (codeUnit.CodeSpaceSize < m_Limits.MinCodeSize)
+            m_Limits.MinCodeSize = codeUnit.CodeSpaceSize;
+        if (codeUnit.CodeSpaceSize > m_Limits.MaxCodeSize)
+            m_Limits.MaxCodeSize = codeUnit.CodeSpaceSize;
+        if (codeUnit.Code < m_Limits.FirstChar.Code)
+            m_Limits.FirstChar = codeUnit;
+        if (codeUnit.Code > m_Limits.LastChar.Code)
+            m_Limits.LastChar = codeUnit;
+    }
 }
 
 // Get the inverse code point -> char code map, building it on first use.
@@ -405,8 +412,10 @@ bool PdfCharCodeMap::tryFixNextRanges(const CodeUnitRanges::iterator& it, unsign
     bool hasInvalidRanges = false;
     while (curr != m_Ranges.end())
     {
-        // Try to find nodes with overlapping range
-        if (prevRangeCodeUpper > curr->SrcCodeLo.Code)
+        // Try to find nodes with overlapping range. Ranges are
+        // ordered by code size, so the next ones have a bigger size
+        if (curr->SrcCodeLo.CodeSpaceSize == it->SrcCodeLo.CodeSpaceSize
+            && prevRangeCodeUpper > curr->SrcCodeLo.Code)
         {
             // The current range is invalid, extract it
             hasInvalidRanges = true;

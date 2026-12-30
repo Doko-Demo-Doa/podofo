@@ -36,6 +36,49 @@ TEST_CASE("TestAdditionalXMPMetatadata")
     REQUIRE(*metadata.GetMetadata(PdfAdditionalMetadata::PdfAIdCorr) == "2:2011");
 }
 
+TEST_CASE("TestXMPMetadata")
+{
+    // dc:title and dc:description are language alternatives, dc:creator is
+    // an ordered list, the other properties are simple text
+    string_view xmp = R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Title</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>Author</rdf:li></rdf:Seq></dc:creator><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Subject</rdf:li></rdf:Alt></dc:description><pdf:Keywords>Keywords</pdf:Keywords><xmp:CreatorTool>Creator</xmp:CreatorTool><pdf:Producer>Producer</pdf:Producer><xmp:CreateDate>2024-01-02T03:04:05Z</xmp:CreateDate><xmp:ModifyDate>2025-06-07T08:09:10Z</xmp:ModifyDate></rdf:Description></rdf:RDF></x:xmpmeta>)";
+    auto packet = PdfXMPPacket::Create(xmp);
+    auto metadata = packet->GetMetadata();
+    REQUIRE(*metadata.Title == "Title");
+    REQUIRE(*metadata.Author == "Author");
+    REQUIRE(*metadata.Subject == "Subject");
+    REQUIRE(*metadata.Keywords == "Keywords");
+    REQUIRE(*metadata.Creator == "Creator");
+    REQUIRE(*metadata.Producer == "Producer");
+    REQUIRE(metadata.CreationDate->ToStringW3C() == "2024-01-02T03:04:05Z");
+    REQUIRE(metadata.ModDate->ToStringW3C() == "2025-06-07T08:09:10Z");
+}
+
+TEST_CASE("TestXMPMetadataRoundTrip")
+{
+    PdfMetadataStore metadata;
+    metadata.Title = PdfString("Title");
+    metadata.Author = PdfString("Author");
+    metadata.Subject = PdfString("Subject");
+    metadata.Keywords = PdfString("Keywords");
+    metadata.Creator = PdfString("Creator");
+    metadata.Producer = PdfString("Producer");
+    metadata.CreationDate = PdfDate::ParseW3C("2024-01-02T03:04:05Z");
+    metadata.ModDate = PdfDate::ParseW3C("2025-06-07T08:09:10Z");
+
+    PdfXMPPacket packet;
+    packet.SetMetadata(metadata);
+    auto reparsed = PdfXMPPacket::Create(packet.ToString());
+    auto roundTrip = reparsed->GetMetadata();
+    REQUIRE(*roundTrip.Title == "Title");
+    REQUIRE(*roundTrip.Author == "Author");
+    REQUIRE(*roundTrip.Subject == "Subject");
+    REQUIRE(*roundTrip.Keywords == "Keywords");
+    REQUIRE(*roundTrip.Creator == "Creator");
+    REQUIRE(*roundTrip.Producer == "Producer");
+    REQUIRE(*roundTrip.CreationDate == *metadata.CreationDate);
+    REQUIRE(*roundTrip.ModDate == *metadata.ModDate);
+}
+
 TEST_CASE("TestNormalizeXMP")
 {
     TestNormalizeXMP("TestXMP1");
@@ -80,6 +123,84 @@ TEST_CASE("TestXMPAttributeEntityNotExpanded")
     auto packet = PdfXMPPacket::Create(xmp);
     auto metadata = packet->GetMetadata();
     REQUIRE(*metadata.Producer == "&a;");
+}
+
+// A PDF/A-4 document with no /Info and no "xmp:ModifyDate"
+static string_view s_pdfa4Pdf = R"(%PDF-2.0
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [] /Count 0 >>
+endobj
+3 0 obj
+<< /Type /Metadata /Subtype /XML /Length 275 >>
+stream
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"><pdfaid:part>4</pdfaid:part><pdfaid:rev>2020</pdfaid:rev></rdf:Description></rdf:RDF></x:xmpmeta>
+endstream
+endobj
+4 0 obj
+<< /Type /XRef /Size 5 /W [1 2 2] /Root 1 0 R /Filter /ASCIIHexDecode /Length 50 >>
+stream
+000000FFFF010009000001004A000001007E00000101E20000
+endstream
+endobj
+startxref
+482
+%%EOF)";
+
+TEST_CASE("TestPdfA4ModDateOnlyInInfo")
+{
+    // With a catalog /PieceInfo the date goes only to /Info, and the XMP stream is not rewritten
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(s_pdfa4Pdf);
+    REQUIRE(doc.GetMetadata().GetPdfALevel() == PdfALevel::L4);
+    doc.GetCatalog().GetDictionary().AddKey("PieceInfo"_n, PdfDictionary());
+
+    string buff(s_pdfa4Pdf);
+    StringStreamDevice device(buff);
+    doc.SaveUpdate(device);
+    REQUIRE(buff.find("/XML", s_pdfa4Pdf.size()) == string::npos);
+
+    doc.LoadFromBuffer(buff);
+    REQUIRE(doc.GetInfo() != nullptr);
+    REQUIRE(doc.GetInfo()->GetModDate() != nullptr);
+    REQUIRE(PdfXMPPacket::Create(doc.GetCatalog().GetMetadataStreamValue())->GetMetadata().ModDate == nullptr);
+}
+
+TEST_CASE("TestPdfA4ModDateInXMPWithoutPieceInfo")
+{
+    // ISO 19005-4:2020 6.1.3: /Info is not allowed without a catalog /PieceInfo,
+    // so the date goes to XMP
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(s_pdfa4Pdf);
+
+    string buff(s_pdfa4Pdf);
+    StringStreamDevice device(buff);
+    doc.SaveUpdate(device);
+
+    doc.LoadFromBuffer(buff);
+    REQUIRE(doc.GetInfo() == nullptr);
+    REQUIRE(PdfXMPPacket::Create(doc.GetCatalog().GetMetadataStreamValue())->GetMetadata().ModDate != nullptr);
+}
+
+TEST_CASE("TestPdfA4SettersSkipInfo")
+{
+    // ISO 19005-4:2020 6.1.3: /Info shall only contain a ModDate entry
+    PdfMemDocument doc;
+    doc.LoadFromBuffer(s_pdfa4Pdf);
+    doc.GetCatalog().GetDictionary().AddKey("PieceInfo"_n, PdfDictionary());
+    doc.GetMetadata().SetTitle(PdfString("Test title"));
+
+    string buff(s_pdfa4Pdf);
+    StringStreamDevice device(buff);
+    doc.SaveUpdate(device);
+
+    doc.LoadFromBuffer(buff);
+    auto& infoDict = doc.GetInfo()->GetDictionary();
+    REQUIRE(infoDict.GetSize() == 1);
+    REQUIRE(infoDict.HasKey("ModDate"));
+    REQUIRE(*PdfXMPPacket::Create(doc.GetCatalog().GetMetadataStreamValue())->GetMetadata().Title == "Test title");
 }
 
 #if LIBXML_VERSION >= 21500
